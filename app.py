@@ -22,11 +22,14 @@ import io
 import hashlib
 import json
 import os
+import posixpath
 import re
 import zipfile
 import xml.etree.ElementTree as ET
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -42,7 +45,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 CONVERSATIONS_PATH = APP_DIR / "conversations.json"
 CONVERSATION_INDEX_PATH = APP_DIR / "conversation_index.json"
 CONVERSATION_CACHE_DIR = APP_DIR / "conversation_cache"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 24 * 1024 * 1024
@@ -50,6 +53,7 @@ MAX_IMAGE_DATA_URL = 6_000_000
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 100
 FILE_LOCK = threading.RLock()
+POWERPOINT_LOCK = threading.Lock()
 
 # 固定、无时间戳、无随机内容的系统提示词，是提高前缀缓存命中率的关键。
 SYSTEM_PROMPT = (
@@ -125,7 +129,7 @@ DEFAULT_TOOL_INSTRUCTIONS = (
 
 def default_settings() -> dict:
     return {
-        "memory": {"enabled": False, "provider_id": "", "model_id": "", "review_prompt": ""},
+        "memory": {"enabled": False, "provider_id": "", "model_id": "", "effort": "none", "conversation_prompt": "", "profile_prompt": ""},
         "web": {"enabled": False, "api_key": "", "max_results": WEB_SEARCH_DEFAULT_RESULTS},
     }
 
@@ -716,7 +720,123 @@ def _is_significant_page_image(info: dict, page_area: float) -> bool:
     return width >= 240 and height >= 160
 
 
-def _extract_pdf_content(raw: bytes) -> tuple[str, int, list[dict], bool, bool]:
+def _pptx_relationships(read_xml, part: str, kind: str) -> dict[str, str]:
+    folder, filename = posixpath.split(part)
+    rels = read_xml(posixpath.join(folder, "_rels", filename + ".rels"), optional=True)
+    result = {}
+    for rel in rels if rels is not None else ():
+        if rel.get("TargetMode", "Internal").lower() != "internal" or not rel.get("Type", "").endswith("/" + kind):
+            continue
+        target = unquote(rel.get("Target", ""))
+        if target:
+            path = posixpath.normpath(target.lstrip("/") if target.startswith("/") else posixpath.join(folder, target))
+            if path.startswith("ppt/"):
+                result[rel.get("Id", "")] = path
+    return result
+
+
+def _pptx_rel_id(element, name: str) -> str:
+    return next((value for key, value in element.attrib.items()
+                 if key.endswith("/relationships}" + name)), "")
+
+
+def _extract_pptx_content(raw: bytes) -> tuple[str, int, list[dict], bool]:
+    text_parts: list[str] = []
+    images: list[dict] = []
+    images_truncated = False
+    expanded_bytes = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            def read_xml(part: str, *, optional: bool = False):
+                nonlocal expanded_bytes
+                try:
+                    entry = archive.getinfo(part)
+                except KeyError:
+                    if optional:
+                        return None
+                    raise
+                expanded_bytes += entry.file_size
+                if expanded_bytes > 100 * 1024 * 1024:
+                    raise ApiError("PPTX 内部 XML 解压后过大，请拆分演示文稿")
+                return ET.fromstring(archive.read(entry))
+
+            presentation = "ppt/presentation.xml"
+            root = read_xml(presentation)
+            slides = root.findall("./{*}sldIdLst/{*}sldId")
+            slide_paths = _pptx_relationships(read_xml, presentation, "slide")
+            media_types = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".gif": "gif", ".webp": "webp"}
+            for number, slide in enumerate(slides, 1):
+                part = slide_paths[_pptx_rel_id(slide, "id")]
+                contents = read_xml(part)
+                lines = ["".join(node.text or "" for node in paragraph.iterfind(".//{*}t")).strip()
+                         for paragraph in contents.iterfind(".//{*}p")]
+                lines = [line for line in lines if line]
+                pictures = _pptx_relationships(read_xml, part, "image")
+                seen: set[str] = set()
+                before = len(images)
+                for blip in contents.iterfind(".//{*}blip"):
+                    path = pictures.get(_pptx_rel_id(blip, "embed"))
+                    if not path or path in seen:
+                        continue
+                    seen.add(path)
+                    mime = media_types.get(Path(path).suffix.lower())
+                    entry = archive.getinfo(path)
+                    prefix = f"data:image/{mime};base64,"
+                    if not mime or len(prefix) + ((entry.file_size + 2) // 3) * 4 > MAX_IMAGE_DATA_URL:
+                        images_truncated = True
+                        continue
+                    images.append({"page": number, "data_url": prefix + base64.b64encode(archive.read(entry)).decode("ascii")})
+                if lines or len(images) > before:
+                    text_parts.append(f"--- 第 {number} 页 ---\n" + ("\n".join(lines) or "[内嵌图片已附]"))
+    except (KeyError, zipfile.BadZipFile, ET.ParseError, RuntimeError, NotImplementedError) as exc:
+        raise ApiError("PPTX 无法解析，文件可能已损坏、加密或格式不受支持") from exc
+    return "\n\n".join(text_parts), len(slides), images, images_truncated
+
+
+def _powerpoint_to_pdf(raw: bytes, suffix: str) -> bytes:
+    if os.name != "nt":
+        raise ApiError("自动转换需要 Windows 桌面版 PowerPoint")
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    # Use only temporary copies. Never close the application or other presentations.
+    script = r'''
+$ErrorActionPreference = 'Stop'
+$app = New-Object -ComObject PowerPoint.Application
+$previousSecurity = $app.AutomationSecurity
+try {
+    $app.AutomationSecurity = 3 # msoAutomationSecurityForceDisable
+    $deck = $app.Presentations.Open($env:XXF_SLIDE_INPUT, -1, 0, 0)
+} finally {
+    $app.AutomationSecurity = $previousSecurity
+}
+try {
+    $deck.SaveCopyAs($env:XXF_SLIDE_PDF, 32) # ppSaveAsPDF
+} finally {
+    $deck.Close()
+}
+'''
+    command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    # Serialize conversions because PowerPoint's automation security is application-wide.
+    with POWERPOINT_LOCK:
+        with tempfile.TemporaryDirectory(prefix="xiaoxiao-feiyu-slides-", ignore_cleanup_errors=True) as directory:
+            source = Path(directory) / ("slides" + suffix)
+            output = Path(directory) / "slides.pdf"
+            source.write_bytes(raw)
+            env = dict(os.environ, XXF_SLIDE_INPUT=str(source), XXF_SLIDE_PDF=str(output))
+            try:
+                subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", command],
+                               env=env, capture_output=True, check=True, timeout=90,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+                pdf = output.read_bytes()
+            except subprocess.TimeoutExpired as exc:
+                raise ApiError("PowerPoint 转换超时") from exc
+            except (OSError, subprocess.CalledProcessError) as exc:
+                raise ApiError("本机 PowerPoint 无法打开或导出该演示文稿") from exc
+    if not pdf.startswith(b"%PDF-"):
+        raise ApiError("PowerPoint 未生成有效的 PDF")
+    return pdf
+
+
+def _extract_pdf_content(raw: bytes, *, as_slides: bool = False) -> tuple[str, int, list[dict], bool, bool]:
     try:
         import pymupdf as fitz  # type: ignore
     except ImportError:
@@ -737,13 +857,23 @@ def _extract_pdf_content(raw: bytes) -> tuple[str, int, list[dict], bool, bool]:
     pages_truncated = False
     try:
         for index, page in enumerate(doc):
-            if index >= MAX_PDF_PAGES:
+            if not as_slides and index >= MAX_PDF_PAGES:
                 pages_truncated = True
                 break
             page_text = (page.get_text("text") or "").strip()
             if page_text:
                 text_parts.append(f"--- 第 {index + 1} 页 ---\n{page_text}")
                 total_text += len(page_text)
+
+            if as_slides:
+                rendered = _render_pdf_page(page, fitz)
+                if rendered:
+                    page_images.append({**rendered, "page": index + 1, "has_text": bool(page_text)})
+                    if not page_text:
+                        text_parts.append(f"--- 第 {index + 1} 页（幻灯片画面已附）---")
+                else:
+                    images_truncated = True
+                continue
 
             page_area = max(1.0, float(page.rect.width) * float(page.rect.height))
             infos = _page_image_infos(page)
@@ -786,12 +916,9 @@ def _extract_pdf_content(raw: bytes) -> tuple[str, int, list[dict], bool, bool]:
         doc.close()
 
     if page_images:
-        page_numbers: list[str] = []
-        for image in page_images:
-            page_number = str(image.get("page") or "?")
-            if page_number not in page_numbers:
-                page_numbers.append(page_number)
-        text_parts.insert(0, f"[PDF 已附页面图片：第 {', '.join(page_numbers)} 页]")
+        page_numbers = dict.fromkeys(str(image.get("page") or "?") for image in page_images)
+        kind = "演示文稿" if as_slides else "PDF"
+        text_parts.insert(0, f"[{kind}已附页面图片：第 {', '.join(page_numbers)} 页]")
     if pages_truncated:
         text_parts.append(f"[PDF 共 {page_count} 页，仅处理前 {MAX_PDF_PAGES} 页]")
     return "\n\n".join(text_parts), page_count, page_images, images_truncated, pages_truncated
@@ -806,12 +933,29 @@ def extract_file_text(name: str, raw: bytes) -> dict:
     page_images: list[dict] = []
     images_truncated = False
     pages_truncated = False
+    notice = ""
     if suffix == ".pdf":
         text, pages, page_images, images_truncated, pages_truncated = _extract_pdf_content(raw)
         if not text.strip() and not page_images:
             raise ApiError("PDF 没有可提取的文字或图片")
         if not text.strip():
             text = "[PDF 为扫描版，页面已作为图片附上]"
+    elif suffix in (".ppt", ".pptx"):
+        try:
+            # Avoid opening arbitrary legacy files in Office when their container signature is wrong.
+            if suffix == ".ppt" and not raw.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+                raise ApiError("文件不是有效的 PowerPoint 97–2003 演示文稿")
+            if suffix == ".pptx" and not zipfile.is_zipfile(io.BytesIO(raw)):
+                raise ApiError("文件不是可直接处理的 PPTX 压缩包")
+            pdf = _powerpoint_to_pdf(raw, suffix)
+            text, pages, page_images, images_truncated, pages_truncated = _extract_pdf_content(pdf, as_slides=True)
+        except ApiError as exc:
+            if suffix == ".ppt":
+                raise ApiError(f"{exc.message}；可在 PowerPoint 中另存为 .pptx 或 PDF 后上传") from exc
+            text, pages, page_images, images_truncated = _extract_pptx_content(raw)
+            notice = "未能渲染整页，已直接提取 PPTX 文字和可用内嵌图片"
+        if not text.strip() and not page_images:
+            raise ApiError("演示文稿没有可提取的文字或图片，可先导出 PDF 后上传")
     elif suffix == ".docx":
         text = _extract_docx_text(raw)
     elif suffix == ".doc":
@@ -823,7 +967,7 @@ def extract_file_text(name: str, raw: bytes) -> dict:
     else:
         text = _decode_text_bytes(raw)
         if "\x00" in text[:4000]:
-            raise ApiError("不支持这种二进制文件，请上传 PDF、DOCX 或文本文件")
+            raise ApiError("不支持这种二进制文件，请上传 PDF、PPT/PPTX、DOCX 或文本文件")
     text, truncated = _normalize_extracted_text(text)
     if not text.strip() and not page_images:
         raise ApiError("文件没有可提取的文字或图片")
@@ -834,6 +978,8 @@ def extract_file_text(name: str, raw: bytes) -> dict:
         "truncated": truncated,
         "pages": pages or None,
     }
+    if notice:
+        result["notice"] = notice
     if page_images:
         result["page_images"] = page_images
     if images_truncated:
@@ -1379,22 +1525,32 @@ MEMORY_SUMMARY_COMPRESS_SYSTEM = (
 )
 
 
-MEMORY_REVIEW_SYSTEM = (
-    "你是长期记忆整理器。只根据提供的对话证据更新记忆，不能猜测用户性格、水平、身份或偏好。"
-    "只保存有明确依据、以后仍然有用的信息；一次性请求、临时任务状态和已完成工作的流水账不要写成长期偏好。"
-    "用户明确说“以后都这样/记住/别再”时才可升级为稳定偏好。后来的纠正要覆盖旧结论。"
-    "先判断整段对话是否值得长期记忆：寒暄、客套、单纯闲聊、一次性短问答、临时操作和以后不需要复用的内容都应标记为 false。"
-    "只有对话对以后仍有复用价值，或用户明确要求记住时才标记为 true。已有摘要本身有意义时，不能因为最近一轮闲聊就改成 false。"
-    "不得保存 API Key、密码、令牌、身份证号等敏感信息。"
-    "用户画像必须写成陈述句而非命令句，总长度不能超过 2500 个中文字符。"
-    "profile 必须是有条理的 Markdown，禁止写成一整段。固定使用以下二级标题分组："
-    "## 基本信息、## 偏好与习惯、## 学习与工作方式、## 当前长期目标、## 重要约束。"
-    "每个分类下每条信息单独一行并以 '- ' 开头；只保留有可靠证据且以后仍有用的内容。"
-    "没有内容的分类直接省略。合并旧画像时要去重、消除矛盾，不要写流水账，也不要把对话索引摘要塞进画像。"
-    "conversation_summary 必须压缩到 300 个中文字符以内，保留主题、结论和关键事实。"
-    "只输出一个 JSON 对象，不要 Markdown 代码围栏，格式为："
-    '{"worth_remembering":true,"profile":"完整的新用户画像","conversation_summary":"当前会话摘要","keywords":["关键词1","关键词2"]}'
+MEMORY_CONVERSATION_SYSTEM = (
+    "你负责整理一次会话的记忆，不负责维护用户总画像。只根据给出的对话证据工作，不能猜测。"
+    "先判断这次会话是否值得进入长期记忆。寒暄、客套、闲聊、一次性短问答、临时操作和以后不会复用的内容标记为 false。"
+    "值得记录时，conversation_summary 只写以后找回和继续工作所需的内容：具体主题、已确认结论、关键事实、未完成事项。"
+    "不要写问候、过程叙述、逐轮复述、工具调用流水、模型长推导或可随时重算的中间步骤。"
+    "摘要不超过 300 个中文字符；只写一段紧凑文字，不写 Markdown 标题。keywords 输出 3-8 个具体检索词。"
+    "profile_candidates 只列会改变未来协作方式的稳定信息，例如用户明确表达的长期偏好、目标、重要约束，或明确要求以后记住的事实。"
+    "每条候选必须短、陈述式、有原文依据；最多 5 条，每条不超过 80 个中文字符。"
+    "例题编号与数字、某次作业或项目的细枝末节、一次报错、安装步骤、临时状态和模型自己的解释不能作为画像候选。"
+    "用户明确纠正旧偏好时，候选要写成新结论。不得保存 API Key、密码、令牌、身份证号等敏感信息。"
+    "只输出 JSON，不要代码围栏，格式："
+    '{"worth_remembering":true,"conversation_summary":"...","keywords":["..."],"profile_candidates":["..."]}'
 )
+
+MEMORY_PROFILE_SYSTEM = (
+    "你负责合并用户长期画像。输入是现有画像和从一次会话中提取的少量候选信息。"
+    "只输出更新后的完整画像，不要解释，不要代码围栏，不要 JSON。"
+    "保持 Markdown，固定使用以下二级标题：## 基本信息、## 偏好与习惯、## 学习与工作方式、## 当前长期目标、## 重要约束。"
+    "没有可靠内容的分类直接省略；每条一行，以 '- ' 开头，写陈述句。"
+    "只吸收会影响未来协作方式的稳定偏好、目标、约束和明确要求记住的事实。"
+    "禁止写入例题、作业题号、一次性任务、临时状态、报错排查过程、工具流水账、项目细枝末节或对话摘要。"
+    "宁缺毋滥：已有信息足够时保持原画像；同类信息合并，不要罗列近义条目；不要按对话逐条追加。"
+    "新候选和旧画像冲突时，只在候选明确表示用户纠正或改变主意时覆盖旧结论。"
+    "不得保存 API Key、密码、令牌、身份证号等敏感信息。总长度不得超过 2500 个中文字符。"
+)
+
 
 
 def _clean_profile(value: str) -> str:
@@ -1440,6 +1596,13 @@ def load_memory() -> dict:
             "last_failed_at": state.get("last_failed_at"),
             "pending_message_count": int(state.get("pending_message_count") or 0),
             "last_activity_at": state.get("last_activity_at"),
+            "profile_pending_candidates": [
+                str(item).strip()[:80]
+                for item in (state.get("profile_pending_candidates") or [])
+                if str(item).strip()
+            ][:5],
+            "profile_pending_source": str(state.get("profile_pending_source") or ""),
+            "profile_pending_conversation_title": str(state.get("profile_pending_conversation_title") or "")[:120],
         }
     items = data.get("conversations")
     if not isinstance(items, list):
@@ -1534,6 +1697,9 @@ def _review_state(memory: dict, conversation_id: str) -> dict:
     state.setdefault("last_error", "")
     state.setdefault("last_failed_at", None)
     state.setdefault("pending_message_count", 0)
+    state.setdefault("profile_pending_candidates", [])
+    state.setdefault("profile_pending_source", "")
+    state.setdefault("profile_pending_conversation_title", "")
     return state
 
 
@@ -1546,6 +1712,9 @@ def _mark_review_success(memory: dict, conv: dict, worth_remembering: bool) -> d
     state["last_error"] = ""
     state["last_failed_at"] = None
     state["pending_message_count"] = 0
+    state["profile_pending_candidates"] = []
+    state["profile_pending_source"] = ""
+    state["profile_pending_conversation_title"] = ""
     state["last_activity_at"] = _conversation_last_activity(conv)
     return state
 
@@ -1556,6 +1725,24 @@ def _mark_review_failure(memory: dict, conv: dict, error: str) -> dict:
     state["last_error"] = str(error or "unknown error")[:500]
     state["last_failed_at"] = utc_now()
     state["pending_message_count"] = len(conv.get("messages") or [])
+    state["last_activity_at"] = _conversation_last_activity(conv)
+    return state
+
+
+def _mark_profile_candidates(memory: dict, conv: dict, candidates: list[str]) -> dict:
+    state = _review_state(memory, str(conv.get("id") or ""))
+    state["profile_pending_candidates"] = candidates
+    state["profile_pending_source"] = str(conv.get("id") or "")
+    state["profile_pending_conversation_title"] = str(conv.get("title") or "对话")
+    return state
+
+
+def _mark_profile_failure(memory: dict, conv: dict, error: str) -> dict:
+    state = _review_state(memory, str(conv.get("id") or ""))
+    state["failures"] = int(state.get("failures") or 0) + 1
+    state["last_error"] = f"画像合并失败：{str(error or 'unknown error')}"[:500]
+    state["last_failed_at"] = utc_now()
+    state["updated_at"] = None
     state["last_activity_at"] = _conversation_last_activity(conv)
     return state
 
@@ -1845,7 +2032,41 @@ def _memory_review_transcript(turns: list[tuple[dict, list[dict]]], limit_chars:
     return "\n\n".join(reversed(selected))
 
 
-def _compress_memory_summary(provider: dict, model_id: str, title: str, summary: str) -> str:
+def _memory_effort(settings: dict, provider: dict, model_id: str) -> str:
+    requested = str(settings.get("effort") or "none").strip()
+    model_info = find_model(provider, model_id) or {}
+    levels = [str(item) for item in (model_info.get("efforts") or [])]
+    if levels:
+        if requested in levels:
+            return requested
+        return str(model_info.get("default_effort") or levels[0])
+    return requested if requested in STANDARD_EFFORTS else "none"
+
+
+def _collect_memory_text(provider: dict, model_id: str, messages: list[dict], effort: str) -> str:
+    chunks: list[str] = []
+    for event_type, data in stream_chat(provider, model_id, messages, effort):
+        if event_type == "content":
+            chunks.append(str(data.get("text") or ""))
+    return "".join(chunks).strip()
+
+
+def _extract_json_object(text: str) -> dict:
+    raw = str(text or "").strip()
+    if raw.startswith(chr(96) * 3):
+        raw = re.sub(r"^" + chr(96) * 3 + r"[a-zA-Z]*\s*", "", raw)
+        raw = re.sub(r"\s*" + chr(96) * 3 + r"$", "", raw)
+    start = raw.index("{")
+    end = raw.rindex("}") + 1
+    value = json.loads(raw[start:end])
+    if not isinstance(value, dict):
+        raise ValueError("memory response is not an object")
+    return value
+
+
+def _compress_memory_summary(
+    provider: dict, model_id: str, title: str, summary: str, effort: str = "none"
+) -> str:
     source = str(summary or "").strip()
     if len(source) <= MEMORY_INDEX_SUMMARY_MAX_CHARS:
         return source
@@ -1853,18 +2074,57 @@ def _compress_memory_summary(provider: dict, model_id: str, title: str, summary:
         {"role": "system", "content": MEMORY_SUMMARY_COMPRESS_SYSTEM},
         {"role": "user", "content": f"标题：{title}\n\n原摘要：\n{source}"},
     ]
-    chunks = []
     try:
-        for event_type, data in stream_chat(provider, model_id, messages, ""):
-            if event_type == "content":
-                chunks.append(str(data.get("text") or ""))
+        compressed = re.sub(r"\s+", " ", _collect_memory_text(provider, model_id, messages, effort)).strip()
     except Exception:
         return ""
-    compressed = re.sub(r"\s+", " ", "".join(chunks)).strip()
     compressed = compressed.strip(" #*`'\"“”‘’")
     if not compressed or len(compressed) > MEMORY_INDEX_SUMMARY_MAX_CHARS:
         return ""
     return compressed
+
+
+def _merge_memory_profile(
+    provider: dict, model_id: str, effort: str, profile_prompt: str, profile: str, candidates: list[str]
+) -> str:
+    if not candidates:
+        return ""
+    candidate_text = "\n".join(f"- {item}" for item in candidates)
+    messages = [
+        {"role": "system", "content": profile_prompt or MEMORY_PROFILE_SYSTEM},
+        {
+            "role": "user",
+            "content": "【现有用户画像】\n" + (profile or "（暂无）")
+            + "\n\n【本次会话候选】\n" + candidate_text,
+        },
+    ]
+    merged = _collect_memory_text(provider, model_id, messages, effort)
+    if merged.startswith(chr(96) * 3):
+        merged = re.sub(r"^" + chr(96) * 3 + r"[a-zA-Z]*\s*", "", merged)
+        merged = re.sub(r"\s*" + chr(96) * 3 + r"$", "", merged)
+    return _clean_profile(merged)
+
+
+def _safe_profile_candidates(value) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    result: list[str] = []
+    one_off_markers = (
+        "例题", "题号", "作业", "幻灯片", "第几页", "文件", "报错", "安装",
+        "这次", "本次", "本页", "这个项目", "刚刚", "临时",
+    )
+    for item in value:
+        text = re.sub(r"\s+", " ", str(item or "")).strip(" -•\t")
+        if not text:
+            continue
+        if any(marker in text for marker in one_off_markers):
+            continue
+        text = text[:80]
+        if text not in result:
+            result.append(text)
+        if len(result) >= 5:
+            break
+    return result
 
 
 def _memory_scan_worker() -> None:
@@ -1875,7 +2135,10 @@ def _memory_scan_worker() -> None:
             return
         provider_id = str(memory_settings.get("provider_id") or "")
         model_id = str(memory_settings.get("model_id") or "")
-        review_prompt = str(memory_settings.get("review_prompt") or MEMORY_REVIEW_SYSTEM).strip()
+        conversation_prompt = str(
+            memory_settings.get("conversation_prompt") or MEMORY_CONVERSATION_SYSTEM
+        ).strip()
+        profile_prompt = str(memory_settings.get("profile_prompt") or MEMORY_PROFILE_SYSTEM).strip()
         try:
             provider = provider_by_id(config, provider_id)
             model_info = find_model(provider, model_id)
@@ -1883,6 +2146,7 @@ def _memory_scan_worker() -> None:
             return
         if not model_info:
             return
+        memory_effort = _memory_effort(memory_settings, provider, model_id)
         conversations = load_conversations()
     memory = load_memory()
     sync_memory_entries(memory, conversations)
@@ -1897,6 +2161,7 @@ def _memory_scan_worker() -> None:
             model_id,
             str(entry.get("title") or "对话"),
             summary,
+            memory_effort,
         )
         if not compressed:
             continue
@@ -1933,13 +2198,18 @@ def _memory_scan_worker() -> None:
         turns = split_turns(conv.get("messages") or [])
         transcript = _memory_review_transcript(turns, MEMORY_REVIEW_CONTEXT_CHARS)
         entry = _memory_entry(memory, conv_id)
-        prompt = "【现有用户画像】\n" + (str(memory.get("profile") or "") or "（暂无）") + "\n\n【当前对话已有摘要】\n" + (str(entry.get("summary") or "") if entry else "（暂无）") + "\n\n【最近对话】\n" + transcript
-        messages = [{"role": "system", "content": review_prompt}, {"role": "user", "content": prompt}]
-        chunks = []
+        prompt = (
+            "【当前对话已有摘要】\n"
+            + (str(entry.get("summary") or "") if entry else "（暂无）")
+            + "\n\n【最近对话】\n"
+            + transcript
+        )
+        messages = [
+            {"role": "system", "content": conversation_prompt or MEMORY_CONVERSATION_SYSTEM},
+            {"role": "user", "content": prompt},
+        ]
         try:
-            for event_type, data in stream_chat(provider, model_id, messages, ""):
-                if event_type == "content":
-                    chunks.append(str(data.get("text") or ""))
+            raw = _collect_memory_text(provider, model_id, messages, memory_effort)
         except Exception as exc:
             with FILE_LOCK:
                 fresh = load_memory()
@@ -1948,33 +2218,14 @@ def _memory_scan_worker() -> None:
                 _mark_review_failure(fresh, fresh_conv, str(exc))
                 save_memory(fresh)
             continue
-        raw = "".join(chunks).strip()
-        if raw.startswith(chr(96) * 3):
-            raw = re.sub(r"^" + chr(96) * 3 + r"[a-zA-Z]*\s*", "", raw)
-            raw = re.sub(r"\s*" + chr(96) * 3 + r"$", "", raw)
         try:
-            start = raw.index("{")
-            end = raw.rindex("}") + 1
-            result = json.loads(raw[start:end])
+            result = _extract_json_object(raw)
         except (ValueError, json.JSONDecodeError) as exc:
             with FILE_LOCK:
                 fresh = load_memory()
                 fresh_conversations = load_conversations()
                 fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv_id), conv)
                 _mark_review_failure(fresh, fresh_conv, f"invalid memory JSON: {exc}")
-                save_memory(fresh)
-            continue
-        profile = _clean_profile(result.get("profile") or memory.get("profile"))
-        if len(profile) > PROFILE_MAX_CHARS:
-            with FILE_LOCK:
-                fresh = load_memory()
-                fresh_conversations = load_conversations()
-                fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv_id), conv)
-                _mark_review_failure(
-                    fresh,
-                    fresh_conv,
-                    f"profile_too_long: 画像 {len(profile)} 字，超过 {PROFILE_MAX_CHARS} 字，必须缩短",
-                )
                 save_memory(fresh)
             continue
         summary = str(result.get("conversation_summary") or "").strip()
@@ -1984,6 +2235,7 @@ def _memory_scan_worker() -> None:
                 model_id,
                 str(conv.get("title") or "对话"),
                 summary,
+                memory_effort,
             )
             if not summary:
                 with FILE_LOCK:
@@ -1998,13 +2250,14 @@ def _memory_scan_worker() -> None:
                     save_memory(fresh)
                 continue
         keywords = result.get("keywords") if isinstance(result.get("keywords"), list) else []
+        candidates = _safe_profile_candidates(result.get("profile_candidates"))
         existing_notes = (entry.get("notes") or []) if entry else []
         worth = result.get("worth_remembering")
         if not isinstance(worth, bool):
             worth = bool(summary or existing_notes or (entry and entry.get("summary")))
         if existing_notes:
             worth = True
-        if worth and not (summary or existing_notes or keywords):
+        if worth and not (summary or existing_notes or keywords or candidates):
             worth = False
         with FILE_LOCK:
             fresh = load_memory()
@@ -2013,7 +2266,6 @@ def _memory_scan_worker() -> None:
             if fresh_conv is None:
                 continue
             if worth:
-                fresh["profile"] = profile
                 _upsert_memory_entry(
                     fresh,
                     fresh_conv,
@@ -2025,7 +2277,71 @@ def _memory_scan_worker() -> None:
             else:
                 _remove_memory_entry(fresh, conv_id)
             _mark_review_success(fresh, fresh_conv, worth)
+            if worth and candidates:
+                _mark_profile_candidates(fresh, fresh_conv, candidates)
             save_memory(fresh)
+
+    memory = load_memory()
+    pending_profile: list[tuple[dict, list[str]]] = []
+    for conv in conversations:
+        if conv.get("archived") or conv.get("memory_excluded"):
+            continue
+        state = (memory.get("reviews") or {}).get(str(conv.get("id") or "")) or {}
+        candidates = _safe_profile_candidates(state.get("profile_pending_candidates"))
+        if candidates:
+            pending_profile.append((conv, candidates))
+    if pending_profile:
+        merged_candidates = [
+            f"来自《{str(conv.get('title') or '对话')}》：{candidate}"
+            for conv, candidates in pending_profile
+            for candidate in candidates
+        ]
+        try:
+            merged = _merge_memory_profile(
+                provider,
+                model_id,
+                memory_effort,
+                profile_prompt,
+                str(memory.get("profile") or ""),
+                merged_candidates,
+            )
+        except Exception as exc:
+            for conv, _ in pending_profile:
+                with FILE_LOCK:
+                    fresh = load_memory()
+                    fresh_conversations = load_conversations()
+                    fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv.get("id")), conv)
+                    _mark_profile_failure(fresh, fresh_conv, str(exc))
+                    save_memory(fresh)
+            merged = ""
+            merge_failed = True
+        else:
+            merge_failed = not merged or len(merged) > PROFILE_MAX_CHARS
+            if merge_failed:
+                reason = (
+                    f"画像 {len(merged)} 字，超过 {PROFILE_MAX_CHARS} 字，必须缩短"
+                    if merged else "画像合并没有返回内容"
+                )
+                for conv, _ in pending_profile:
+                    with FILE_LOCK:
+                        fresh = load_memory()
+                        fresh_conversations = load_conversations()
+                        fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv.get("id")), conv)
+                        _mark_profile_failure(fresh, fresh_conv, reason)
+                        save_memory(fresh)
+        if not merge_failed:
+            with FILE_LOCK:
+                fresh = load_memory()
+                fresh["profile"] = merged
+                for conv, _ in pending_profile:
+                    state = _review_state(fresh, str(conv.get("id") or ""))
+                    state["profile_pending_candidates"] = []
+                    state["profile_pending_source"] = ""
+                    state["profile_pending_conversation_title"] = ""
+                    state["failures"] = 0
+                    state["last_error"] = ""
+                    state["last_failed_at"] = None
+                save_memory(fresh)
 
 
 def start_memory_scan() -> bool:
@@ -3296,7 +3612,7 @@ a:hover { text-decoration: underline; }
 .switch input:checked + span::after { transform: translateX(18px); background: var(--accent); }
 .settings-hint { margin: 6px 0 14px; color: var(--faint); font-size: 10.5px; line-height: 1.7; }
 .settings-card .field { margin-top: 14px; }
-.memory-model-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.memory-model-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .memory-model-row select { width: 100%; }
 .memory-review-prompt-textarea { min-height: 190px; max-height: 42vh; }
 .memory-prompt-details { margin-top: 14px; border: 1px solid var(--line); border-radius: 11px; background: rgba(255,255,255,.018); overflow: hidden; }
@@ -3344,7 +3660,7 @@ a:hover { text-decoration: underline; }
 .attachment-file-remove { flex: 0 0 18px; width: 18px; height: 18px; display: grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: var(--faint); }
 .attachment-file-remove:hover { color: var(--danger); background: rgba(255,100,118,.1); }
 .attachment-file-remove svg { width: 9px; height: 9px; }
-.composer.dragging { border-color: rgba(120,169,255,.5); box-shadow: 0 0 0 3px rgba(120,169,255,.06); }
+.chat-page.dragging::after { content: "松开以添加附件"; position: absolute; inset: 8px; z-index: 10; display: grid; place-items: center; border: 2px dashed var(--accent); border-radius: 18px; background: rgba(14,22,35,.84); color: var(--text); font-size: 16px; pointer-events: none; }
 .composer-hint { min-width: 0; color: var(--faint); font-family: var(--mono); font-size: 9px; line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-hint kbd { padding: 0 3px; border: 1px solid var(--line); border-radius: 3px; font-family: var(--mono); font-size: 8.5px; }
 .send-btn { flex: 0 0 34px; width: 34px; height: 34px; display: grid; place-items: center; border: 0; border-radius: 10px; background: var(--accent); color: #0b1524; transition: .16s ease; }
@@ -3657,7 +3973,6 @@ a:hover { text-decoration: underline; }
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.2 2 5 13h5.6L9.8 22 19 10.5h-5.9L13.2 2Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8.5" cy="9.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m4.5 17 5.2-5.2 3.4 3.4 2.4-2.4 4 4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 12h16M12 3.8c2.1 2.3 3.1 5.1 3.1 8.2s-1 5.9-3.1 8.2c-2.1-2.3-3.1-5.1-3.1-8.2S9.9 6.1 12 3.8Z" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
-  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 12h16M12 3.8c2.1 2.3 3.1 5.1 3.1 8.2s-1 5.9-3.1 8.2c-2.1-2.3-3.1-5.1-3.1-8.2S9.9 6.1 12 3.8Z" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6V3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M14 3v4h4M9 12h6M9 16h6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.4 6.7M20 4.5V11h-6.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 7.5h16V19a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19V7.5ZM3 4.5h18v3H3v-3ZM9.5 11.5h5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -3744,7 +4059,7 @@ a:hover { text-decoration: underline; }
           <textarea id="composerInput" rows="1" placeholder="输入消息，和模型聊聊…" autocomplete="off"></textarea>
           <div class="composer-bottom">
             <div class="composer-tools">
-              <button class="attach-btn" id="fileBtn" type="button" aria-label="添加文件" title="添加 PDF / Word / 文本文件"><svg><use href="#i-file"></use></svg></button>
+              <button class="attach-btn" id="fileBtn" type="button" aria-label="添加文件" title="添加 PDF / PowerPoint / Word / 文本文件"><svg><use href="#i-file"></use></svg></button>
               <button class="attach-btn" id="attachBtn" type="button" aria-label="添加图片" title="添加图片（需模型支持视觉）"><svg><use href="#i-image"></use></svg></button>
               <button class="attach-btn" id="webSearchBtn" type="button" aria-label="联网搜索" title="联网搜索（需先配置 Firecrawl）"><svg><use href="#i-globe"></use></svg></button>
               <div class="composer-hint" id="composerHint"><kbd>Enter</kbd> 发送 <span class="sep">·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</div>
@@ -3758,7 +4073,7 @@ a:hover { text-decoration: underline; }
             <button class="send-btn" id="sendBtn" type="submit" aria-label="发送"><svg><use href="#i-send"></use></svg></button>
           </div>
           <input class="sr-only" id="imageInput" type="file" accept="image/*" multiple>
-          <input class="sr-only" id="fileInput" type="file" accept=".pdf,.doc,.docx,.txt,.md,.markdown,.csv,.json" multiple>
+          <input class="sr-only" id="fileInput" type="file" accept=".pdf,.ppt,.pptx,.doc,.docx,.txt,.md,.markdown,.csv,.json" multiple>
         </form>
       </div>
     </section>
@@ -3845,16 +4160,26 @@ a:hover { text-decoration: underline; }
             <div class="memory-model-row">
               <label class="field"><span>整理记忆的供应商</span><select class="input" id="memoryProviderSelect"></select></label>
               <label class="field"><span>整理记忆的模型</span><select class="input" id="memoryModelSelect"></select></label>
+              <label class="field"><span>思考强度</span><select class="input" id="memoryEffortSelect"></select></label>
             </div>
+            <div class="settings-hint">记忆整理分两步：先从单个对话提炼摘要和少量画像候选，再统一合并用户画像。思考强度只影响记忆整理，不影响聊天。</div>
             <details class="memory-prompt-details">
-              <summary><span>记忆整理提示词（画像与索引）</span><span class="memory-prompt-toggle">展开</span></summary>
+              <summary><span>会话整理提示词</span><span class="memory-prompt-toggle">展开</span></summary>
               <div class="memory-prompt-body">
-                <div class="settings-hint">这段提示词同时决定用户画像的分类整理，以及对话索引的摘要、关键词和价值判断。</div>
-                <label class="field"><textarea class="modal-textarea memory-review-prompt-textarea" id="memoryReviewPrompt" maxlength="30000" spellcheck="false"></textarea></label>
-                <div class="settings-hint">保存后从下一次记忆检查开始生效，不修改已有快照。</div>
-                <div class="memory-prompt-detail-actions"><button class="secondary-btn" id="resetMemoryPromptBtn" type="button">恢复默认提示词</button></div>
+                <div class="settings-hint">负责单个对话的价值判断、摘要、关键词和画像候选；不直接改总画像。</div>
+                <label class="field"><textarea class="modal-textarea memory-review-prompt-textarea" id="memoryConversationPrompt" maxlength="30000" spellcheck="false"></textarea></label>
+                <div class="memory-prompt-detail-actions"><button class="secondary-btn" id="resetMemoryConversationPromptBtn" type="button">恢复默认会话提示词</button></div>
               </div>
             </details>
+            <details class="memory-prompt-details">
+              <summary><span>画像合并提示词</span><span class="memory-prompt-toggle">展开</span></summary>
+              <div class="memory-prompt-body">
+                <div class="settings-hint">负责把本次画像候选与现有画像去重、合并；没有候选时不会调用模型。</div>
+                <label class="field"><textarea class="modal-textarea memory-review-prompt-textarea" id="memoryProfilePrompt" maxlength="30000" spellcheck="false"></textarea></label>
+                <div class="memory-prompt-detail-actions"><button class="secondary-btn" id="resetMemoryProfilePromptBtn" type="button">恢复默认画像提示词</button></div>
+              </div>
+            </details>
+            <div class="settings-hint">保存后从下一次记忆检查开始生效，不修改已有快照。</div>
             <div class="memory-actions">
               <button class="primary-btn" id="saveMemorySettingsBtn" type="button">保存记忆设置</button>
               <button class="secondary-btn" id="scanMemoryBtn" type="button">立即检查更新</button>
@@ -3945,7 +4270,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     promptSelection: "",
     webSettings: { enabled: false, configured: false, key_hint: "", max_results: 10 },
     webSearchEnabled: false,
-    memorySettings: { enabled: false, provider_id: "", model_id: "", review_prompt: "", default_review_prompt: "" },
+    memorySettings: { enabled: false, provider_id: "", model_id: "", effort: "none", conversation_prompt: "", profile_prompt: "", default_conversation_prompt: "", default_profile_prompt: "" },
     memoryData: { profile: "", profile_limit: 2500, conversations: [], updated_at: null },
   };
 
@@ -4007,8 +4332,11 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     memoryEnabledToggle: $("#memoryEnabledToggle"),
     memoryProviderSelect: $("#memoryProviderSelect"),
     memoryModelSelect: $("#memoryModelSelect"),
-    memoryReviewPrompt: $("#memoryReviewPrompt"),
-    resetMemoryPromptBtn: $("#resetMemoryPromptBtn"),
+    memoryEffortSelect: $("#memoryEffortSelect"),
+    memoryConversationPrompt: $("#memoryConversationPrompt"),
+    memoryProfilePrompt: $("#memoryProfilePrompt"),
+    resetMemoryConversationPromptBtn: $("#resetMemoryConversationPromptBtn"),
+    resetMemoryProfilePromptBtn: $("#resetMemoryProfilePromptBtn"),
     memoryProfile: $("#memoryProfile"),
     memoryProfileCount: $("#memoryProfileCount"),
     saveMemoryProfileBtn: $("#saveMemoryProfileBtn"),
@@ -4381,8 +4709,11 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
         enabled: Boolean(data.enabled),
         provider_id: data.provider_id || "",
         model_id: data.model_id || "",
-        review_prompt: data.review_prompt || data.default_review_prompt || "",
-        default_review_prompt: data.default_review_prompt || "",
+        effort: data.effort || "none",
+        conversation_prompt: data.conversation_prompt || data.default_conversation_prompt || "",
+        profile_prompt: data.profile_prompt || data.default_profile_prompt || "",
+        default_conversation_prompt: data.default_conversation_prompt || "",
+        default_profile_prompt: data.default_profile_prompt || "",
       };
       state.memoryData = {
         profile: data.profile || "",
@@ -4397,6 +4728,23 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       if (!options.silent) toast(error.message, "error");
       return null;
     }
+  }
+
+  function populateMemoryEffort(preferredEffort = "") {
+    if (!el.memoryEffortSelect) return;
+    const provider = state.providers.find((item) => item.id === el.memoryProviderSelect?.value);
+    const model = modelById(provider, el.memoryModelSelect?.value || "");
+    const levels = Array.isArray(model?.efforts) && model.efforts.length
+      ? model.efforts
+      : ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+    el.memoryEffortSelect.innerHTML = levels.map((level) => (
+      '<option value="' + escapeHtml(level) + '">' + escapeHtml(effortLabel(level)) + '</option>'
+    )).join("");
+    const requested = preferredEffort || state.memorySettings.effort || "none";
+    const chosen = levels.includes(requested)
+      ? requested
+      : (levels.includes(model?.default_effort) ? model.default_effort : (levels.includes("none") ? "none" : levels[0]));
+    el.memoryEffortSelect.value = chosen || "";
   }
 
   function populateMemoryModels(preferredProvider = "", preferredModel = "") {
@@ -4417,6 +4765,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     if (models.some((model) => model.id === currentModel)) {
       el.memoryModelSelect.value = currentModel;
     }
+    populateMemoryEffort(state.memorySettings.effort);
   }
 
   function updateMemoryProfileCount() {
@@ -4432,8 +4781,11 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
   function renderMemorySettings() {
     if (!el.memoryEnabledToggle) return;
     el.memoryEnabledToggle.checked = Boolean(state.memorySettings.enabled);
-    if (el.memoryReviewPrompt) {
-      el.memoryReviewPrompt.value = state.memorySettings.review_prompt || state.memorySettings.default_review_prompt || "";
+    if (el.memoryConversationPrompt) {
+      el.memoryConversationPrompt.value = state.memorySettings.conversation_prompt || state.memorySettings.default_conversation_prompt || "";
+    }
+    if (el.memoryProfilePrompt) {
+      el.memoryProfilePrompt.value = state.memorySettings.profile_prompt || state.memorySettings.default_profile_prompt || "";
     }
     populateMemoryModels(state.memorySettings.provider_id, state.memorySettings.model_id);
     const profile = state.memoryData.profile || "";
@@ -4560,7 +4912,9 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
           enabled: Boolean(el.memoryEnabledToggle.checked),
           provider_id: el.memoryProviderSelect.value,
           model_id: el.memoryModelSelect.value,
-          review_prompt: el.memoryReviewPrompt.value,
+          effort: el.memoryEffortSelect.value,
+          conversation_prompt: el.memoryConversationPrompt.value,
+          profile_prompt: el.memoryProfilePrompt.value,
         },
       });
       state.memorySettings = { ...state.memorySettings, ...(data.memory || {}) };
@@ -6743,9 +7097,9 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
 
   async function addFileAttachments(fileList) {
     const candidates = Array.from(fileList || []);
-    const files = candidates.filter((file) => /\.(pdf|docx?|txt|md|markdown|csv|json)$/i.test(file.name));
+    const files = candidates.filter((file) => /\.(pdf|pptx?|docx?|txt|md|markdown|csv|json)$/i.test(file.name));
     if (!files.length) {
-      if (candidates.length) toast("只支持 PDF、DOC/DOCX 和文本文件", "error");
+      if (candidates.length) toast("只支持 PDF、PPT/PPTX、Word 和文本文件", "error");
       return;
     }
     el.fileBtn.disabled = true;
@@ -6766,6 +7120,8 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
           }
           state.fileAttachments.push(extracted);
           renderAttachments();
+          if (extracted.notice) toast(`${extracted.name}：${extracted.notice}`);
+          if (extracted.images_truncated) toast(`${extracted.name}：部分图片未能附上`, "error");
           if (extracted.truncated) toast(`${extracted.name} 内容过长，已截断`, "error");
         } catch (error) {
           toast(error.message || "文件读取失败", "error");
@@ -6944,18 +7300,20 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
         addImageFiles(files);
       }
     });
-    el.composerForm.addEventListener("dragover", (event) => {
+    el.chatPage.addEventListener("dragover", (event) => {
+      if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
       event.preventDefault();
-      el.composerForm.classList.add("dragging");
+      event.dataTransfer.dropEffect = "copy";
+      el.chatPage.classList.add("dragging");
     });
-    el.composerForm.addEventListener("dragleave", (event) => {
-      if (!el.composerForm.contains(event.relatedTarget)) el.composerForm.classList.remove("dragging");
+    el.chatPage.addEventListener("dragleave", (event) => {
+      if (!el.chatPage.contains(event.relatedTarget)) el.chatPage.classList.remove("dragging");
     });
-    el.composerForm.addEventListener("drop", (event) => {
-      event.preventDefault();
-      el.composerForm.classList.remove("dragging");
+    el.chatPage.addEventListener("drop", (event) => {
       const all = Array.from(event.dataTransfer?.files || []);
+      el.chatPage.classList.remove("dragging");
       if (!all.length) return;
+      event.preventDefault();
       const images = all.filter((file) => file.type && file.type.startsWith("image/"));
       const documents = all.filter((file) => !file.type || !file.type.startsWith("image/"));
       if (images.length) addImageFiles(images);
@@ -7377,10 +7735,15 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     el.addProviderBtn.addEventListener("click", () => openProviderModal());
     el.saveWebSettingsBtn.addEventListener("click", saveWebSettings);
     el.saveMemorySettingsBtn.addEventListener("click", saveMemorySettings);
-    el.resetMemoryPromptBtn.addEventListener("click", () => {
-      el.memoryReviewPrompt.value = state.memorySettings.default_review_prompt || "";
-      toast("已恢复默认提示词，点击“保存记忆设置”后生效");
+    el.resetMemoryConversationPromptBtn.addEventListener("click", () => {
+      el.memoryConversationPrompt.value = state.memorySettings.default_conversation_prompt || "";
+      toast("已恢复默认会话提示词，点击“保存记忆设置”后生效");
     });
+    el.resetMemoryProfilePromptBtn.addEventListener("click", () => {
+      el.memoryProfilePrompt.value = state.memorySettings.default_profile_prompt || "";
+      toast("已恢复默认画像提示词，点击“保存记忆设置”后生效");
+    });
+    el.memoryModelSelect.addEventListener("change", () => populateMemoryEffort(state.memorySettings.effort));
     el.saveMemoryProfileBtn.addEventListener("click", saveMemoryProfile);
     el.memoryProfile.addEventListener("input", updateMemoryProfileCount);
     el.scanMemoryBtn.addEventListener("click", scanMemory);
@@ -7759,8 +8122,11 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     "enabled": bool(settings.get("enabled")),
                     "provider_id": settings.get("provider_id") or "",
                     "model_id": settings.get("model_id") or "",
-                    "review_prompt": settings.get("review_prompt") or MEMORY_REVIEW_SYSTEM,
-                    "default_review_prompt": MEMORY_REVIEW_SYSTEM,
+                    "effort": settings.get("effort") or "none",
+                    "conversation_prompt": settings.get("conversation_prompt") or MEMORY_CONVERSATION_SYSTEM,
+                    "profile_prompt": settings.get("profile_prompt") or MEMORY_PROFILE_SYSTEM,
+                    "default_conversation_prompt": MEMORY_CONVERSATION_SYSTEM,
+                    "default_profile_prompt": MEMORY_PROFILE_SYSTEM,
                     "profile": memory.get("profile") or "",
                     "profile_limit": PROFILE_MAX_CHARS,
                     "conversations": [item for item in (memory.get("conversations") or []) if _entry_is_meaningful(item)],
@@ -8105,19 +8471,41 @@ class HarnessHandler(BaseHTTPRequestHandler):
         enabled = raw_enabled is True or str(raw_enabled).lower() in ("1", "true", "yes")
         provider_id = str(payload.get("provider_id") or "").strip()
         model_id = str(payload.get("model_id") or "").strip()
-        review_prompt = str(payload.get("review_prompt") or "").strip()
-        if len(review_prompt) > MAX_PROMPT_CHARS:
-            raise ApiError(f"记忆整理提示词不能超过 {MAX_PROMPT_CHARS} 个字符")
-        effective_review_prompt = review_prompt or MEMORY_REVIEW_SYSTEM
+        effort = str(payload.get("effort") or "none").strip()
+        conversation_prompt = str(payload.get("conversation_prompt") or "").strip()
+        profile_prompt = str(payload.get("profile_prompt") or "").strip()
+        if effort not in STANDARD_EFFORTS:
+            raise ApiError("记忆思考强度无效")
+        if len(conversation_prompt) > MAX_PROMPT_CHARS or len(profile_prompt) > MAX_PROMPT_CHARS:
+            raise ApiError(f"记忆提示词不能超过 {MAX_PROMPT_CHARS} 个字符")
         with FILE_LOCK:
             config = load_config()
+            provider = provider_by_id(config, provider_id) if provider_id else None
+            model_info = find_model(provider, model_id) if provider and model_id else None
+            if provider_id and model_id:
+                if provider is None or model_info is None:
+                    raise ApiError("记忆模型不存在，请刷新模型配置", 400)
+                levels = [str(item) for item in (model_info.get("efforts") or [])]
+                if levels and effort not in levels:
+                    raise ApiError(f"该模型不支持思考强度 {effort}", 400)
             settings = config.setdefault("settings", {}).setdefault("memory", {})
             settings["enabled"] = enabled
             settings["provider_id"] = provider_id
             settings["model_id"] = model_id
-            settings["review_prompt"] = review_prompt
+            settings["effort"] = effort
+            settings["conversation_prompt"] = conversation_prompt
+            settings["profile_prompt"] = profile_prompt
             save_config(config)
-        self._send_json({"memory": {"enabled": enabled, "provider_id": provider_id, "model_id": model_id, "review_prompt": effective_review_prompt, "default_review_prompt": MEMORY_REVIEW_SYSTEM}})
+        self._send_json({"memory": {
+            "enabled": enabled,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "effort": effort,
+            "conversation_prompt": conversation_prompt or MEMORY_CONVERSATION_SYSTEM,
+            "profile_prompt": profile_prompt or MEMORY_PROFILE_SYSTEM,
+            "default_conversation_prompt": MEMORY_CONVERSATION_SYSTEM,
+            "default_profile_prompt": MEMORY_PROFILE_SYSTEM,
+        }})
 
     def _handle_save_web_settings(self, payload: dict) -> None:
         api_key = str(payload.get("api_key") or "").strip()

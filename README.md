@@ -8,8 +8,8 @@
 
 ## 仓库版本
 
-- 当前程序版本：1.2.0
-- 历史版本：通过 Git 提交历史查看 1.0 和 1.1
+- 当前程序版本：1.3.0
+- 历史版本：通过 Git 提交历史查看 1.0–1.2
 - 许可证：MIT License
 
 仓库根目录始终是当前版本，不再放置旧版目录。历史提交保留当时的程序源码和启动脚本；个人配置、API Key、对话记录、索引、缓存和长期记忆均不进入仓库。
@@ -20,7 +20,7 @@
 
 小小肥鱼是一个本地 WebUI Agent，核心目标是：
 
-- 只使用 Python 标准库运行，不引入 pip/npm 构建链
+- 核心运行时不依赖 pip/npm 构建链；PDF 和演示文稿转换可选使用本机 PyMuPDF
 - 支持多个 OpenAI 兼容供应商
 - 支持多轮对话、流式回答、工具调用和历史管理
 - 尽量保持固定上下文前缀，提高供应商自动上下文缓存命中率
@@ -72,6 +72,13 @@ http://127.0.0.1:8765
 ```
 
 如果端口被占用，程序会自动尝试后续 29 个端口。
+
+### 读取 PowerPoint 附件
+
+- 在聊天区拖入 `.ppt` / `.pptx`（消息列表和输入框都可以），或用文件按钮选择。处理过程在本机完成，不需要先手动转换。
+- Windows 装有桌面版 PowerPoint 且当前 Python 能导入 PyMuPDF 时，程序用 PowerPoint 只读打开临时副本（禁用宏），导出临时 PDF，再提取每页文字与整页图像。图表、公式和排版可以结合图像查看；发送给供应商的是文字与图像，而不是原文件。请使用支持图像输入的模型。
+- 自动转换不可用时，`.pptx` 用标准库按幻灯片顺序提取文字和常用格式的内嵌图片。此模式不能重现整页排版，也不能保证还原图表、矢量图或外部链接图片。
+- 旧版 `.ppt` 转换失败时，请先在 PowerPoint 中另存为 `.pptx` 或导出 PDF。很大的演示文稿如果超出请求体或模型上下文限制，建议拆分上传。
 
 ### 从 Git 仓库获取后首次运行
 
@@ -163,7 +170,7 @@ ThreadingHTTPServer
 | 工具循环 | `run_tool_loop` |
 | 上下文构造 | `build_upstream_messages` |
 | 上下文压缩 | `compress_context` 相关函数 |
-| 文件解析 | `extract_file_text` / `_extract_pdf_content` / `_extract_docx_text` |
+| 文件解析 | `extract_file_text` / `_extract_pdf_content` / `_powerpoint_to_pdf` / `_extract_pptx_content` / `_extract_docx_text` |
 | 记忆 | `load_memory` / `_memory_scan_worker` / `build_memory_snapshot` |
 | 首轮自动标题 | `generate_first_turn_title` |
 | 对话请求主流程 | `HarnessHandler._handle_chat` |
@@ -331,7 +338,12 @@ ThreadingHTTPServer
 | 检查状态 | `memory.json.reviews` | 防止无价值对话重复判断，记录失败重试 |
 | 对话快照 | `conversations.json[*].memory_snapshot` | 每个对话创建时冻结注入的系统记忆文本 |
 
-画像默认使用固定分类：基本信息、偏好与习惯、学习与工作方式、当前长期目标、重要约束。设置页可以编辑“记忆整理提示词（画像与索引）”并恢复默认值；该提示词同时控制画像分类和索引摘要。
+记忆整理分两步：
+
+1. **会话整理**：读取单个对话，只生成价值判断、300 字以内摘要、关键词和最多 5 条画像候选。
+2. **画像合并**：把所有待处理的画像候选与现有画像一起送去去重、合并；没有候选时不发起该请求。
+
+两步共用设置页选择的记忆模型，并分别使用可编辑的“会话整理提示词”和“画像合并提示词”。旧版合并式 `review_prompt` 字段仅为兼容旧配置保留，不再参与新流程。记忆思考强度单独配置，默认 `none`；模型声明支持哪些档位时只显示对应档位。画像默认使用固定分类：基本信息、偏好与习惯、学习与工作方式、当前长期目标、重要约束。
 
 ### 关键区别
 
@@ -399,7 +411,10 @@ ThreadingHTTPServer
   "last_error": "",
   "last_failed_at": null,
   "pending_message_count": 0,
-  "last_activity_at": "..."
+  "last_activity_at": "...",
+  "profile_pending_candidates": [],
+  "profile_pending_source": "",
+  "profile_pending_conversation_title": ""
 }
 ```
 
@@ -411,6 +426,8 @@ ThreadingHTTPServer
 - 模型调用失败、返回非法 JSON 等不会推进已检查进度。
 - 失败次数会累计，后续每次扫描继续重试。
 - 成功后才清零失败状态。
+- 会话整理成功后，画像候选会保留在 `profile_pending_candidates`，等待下一次统一画像合并。
+- 画像合并失败不会重新读取整段对话；候选继续保留，下次扫描只重试画像合并。
 
 ### 扫描触发与条件
 
@@ -426,7 +443,8 @@ ThreadingHTTPServer
 - 至少一轮消息
 - 最后活动时间超过 30 分钟
 - 当前消息数大于上次成功检查的消息数
-- 记忆整理在约 48000 字预算内尽量选择更多最近轮次，不再固定只看最近 4 轮
+- 会话整理在约 48000 字预算内尽量选择更多最近轮次，不再固定只看最近 4 轮
+- 会话整理与画像合并分开请求，画像合并失败会保留候选并在后续检查中重试
 
 单次最多处理 20 条。
 
@@ -472,20 +490,23 @@ https://api.firecrawl.dev/v2/search
 ### 支持类型
 
 - PDF
+- PPT / PPTX
 - DOCX
 - TXT / MD / CSV / JSON / LOG / XML
 - HTML / HTM
 - 其他可解码文本文件
 
-旧版 `.doc` 不支持。
+旧版 `.doc` 不支持。`.pptx` 在 PowerPoint 自动转换不可用时，会退回提取文字和常用格式的内嵌图片；旧版 `.ppt` 需要本机 PowerPoint 转换。
 
-### PDF 策略
+### PDF 与演示文稿策略
 
 - 优先提取文字。
 - 有文字也有页面图片时，两者都发送给支持视觉的模型。
 - 扫描版 PDF 如果没有文字，会把页面渲染成图片。
 - 最多处理前 100 页。
 - 没有本地 OCR。
+- PPT/PPTX 优先由本机 PowerPoint 导出临时 PDF，再同时提取每页文字和整页画面。
+- 演示文稿不会保留原文件上传；发送给供应商的是提取文字和页面图像。
 
 ### 限制
 

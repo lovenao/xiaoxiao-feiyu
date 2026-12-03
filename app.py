@@ -35,6 +35,7 @@ import time
 import uuid
 import webbrowser
 from datetime import datetime, timezone
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, request
@@ -45,7 +46,331 @@ CONFIG_PATH = APP_DIR / "config.json"
 CONVERSATIONS_PATH = APP_DIR / "conversations.json"
 CONVERSATION_INDEX_PATH = APP_DIR / "conversation_index.json"
 CONVERSATION_CACHE_DIR = APP_DIR / "conversation_cache"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
+BRAND_ICON_DATA_URL = (
+    "data:image/webp;base64,"
+    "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"
+)
+FAVICON_DATA_URL = (
+    "data:image/png;base64,"
+    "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"
+)
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 MAX_BODY_BYTES = 24 * 1024 * 1024
@@ -112,6 +437,8 @@ COMPRESS_SYSTEM_PROMPT = (
     "用简体中文分条输出。"
 )
 
+ANYSEARCH_SEARCH_URL = "https://api.anysearch.com/v1/search"
+ANYSEARCH_MAX_RESULTS = 10
 FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
 WEB_SEARCH_MAX_RESULTS = 50
 WEB_SEARCH_DEFAULT_RESULTS = 10
@@ -130,7 +457,7 @@ DEFAULT_TOOL_INSTRUCTIONS = (
 def default_settings() -> dict:
     return {
         "memory": {"enabled": False, "provider_id": "", "model_id": "", "effort": "none", "conversation_prompt": "", "profile_prompt": ""},
-        "web": {"enabled": False, "api_key": "", "max_results": WEB_SEARCH_DEFAULT_RESULTS},
+        "web": {"enabled": False, "provider": "firecrawl", "api_key": "", "anysearch_api_key": "", "max_results": WEB_SEARCH_DEFAULT_RESULTS},
     }
 
 CONTEXT_ERROR_MARKERS = (
@@ -2576,7 +2903,7 @@ def build_chat_payload(
     return payload
 
 
-def _extract_firecrawl_results(data: dict, max_results: int) -> list[dict]:
+def _extract_web_results(data: dict, max_results: int) -> list[dict]:
     candidates = []
     if isinstance(data.get("data"), dict):
         for key in ("web", "results", "links"):
@@ -2655,10 +2982,64 @@ def firecrawl_search(api_key: str, query: str, max_results: int = WEB_SEARCH_DEF
     if not isinstance(data, dict) or data.get("success") is False:
         detail = _extract_error_message(raw)
         raise UpstreamError(f"Firecrawl 搜索失败：{detail}")
-    results = _extract_firecrawl_results(data, limit)
+    results = _extract_web_results(data, limit)
     if not results:
         raise UpstreamError("Firecrawl 没有返回搜索结果")
     return results
+
+
+def public_web_settings(web: dict) -> dict:
+    provider = "anysearch" if web.get("provider") == "anysearch" else "firecrawl"
+    firecrawl_key = str(web.get("api_key") or "").strip()
+    anysearch_key = str(web.get("anysearch_api_key") or "").strip()
+    return {
+        "enabled": bool(web.get("enabled")),
+        "provider": provider,
+        "configured": bool(firecrawl_key) or provider == "anysearch",
+        "key_hint": "••••" + firecrawl_key[-4:] if firecrawl_key else "",
+        "anysearch_key_hint": "••••" + anysearch_key[-4:] if anysearch_key else "",
+        "max_results": _coerce_int(web.get("max_results"), WEB_SEARCH_DEFAULT_RESULTS),
+    }
+
+
+def anysearch_search(api_key: str, query: str, max_results: int) -> list[dict]:
+    limit = max(1, min(ANYSEARCH_MAX_RESULTS, max_results))
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = request.Request(
+        ANYSEARCH_SEARCH_URL,
+        data=json.dumps({"query": query, "max_results": limit}, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with request.urlopen(req, timeout=60, context=ssl.create_default_context()) as resp:
+            raw = resp.read(8 * 1024 * 1024)
+    except error.HTTPError as exc:
+        # AnySearch may include credentials in a quota error body.
+        with exc:
+            message = "额度已用完，请检查账户额度或配置 AnySearch API Key" if exc.code == 402 else "请检查 AnySearch 服务或 API Key"
+            raise UpstreamError(f"AnySearch 搜索失败（HTTP {exc.code}）：{message}", exc.code) from exc
+    except (OSError, IncompleteRead) as exc:
+        raise UpstreamError("读取 AnySearch 响应失败，请稍后重试") from exc
+    try:
+        data = json.loads(_decode_body(raw))
+    except json.JSONDecodeError as exc:
+        raise UpstreamError("AnySearch 返回的不是有效 JSON") from exc
+    if not isinstance(data, dict) or data.get("code") != 0:
+        raise UpstreamError("AnySearch 搜索失败，请检查服务状态或 API Key")
+    results = _extract_web_results(data, limit)
+    if not results:
+        raise UpstreamError("AnySearch 没有返回搜索结果")
+    return results
+
+
+def search_web(web: dict, query: str) -> list[dict]:
+    limit = _coerce_int(web.get("max_results"), WEB_SEARCH_DEFAULT_RESULTS)
+    if web.get("provider") == "anysearch":
+        return anysearch_search(str(web.get("anysearch_api_key") or "").strip(), query, limit)
+    return firecrawl_search(str(web.get("api_key") or "").strip(), query, limit)
 
 
 def normalize_tool_calls(calls: list) -> list[dict]:
@@ -2688,14 +3069,14 @@ def normalize_tool_calls(calls: list) -> list[dict]:
     return normalized
 
 
-def execute_web_tool(call: dict, api_key: str, max_results: int) -> tuple[str, list[dict]]:
+def execute_web_tool(call: dict, web_settings: dict) -> tuple[str, list[dict]]:
     if call["function"]["name"] != "web_search":
         return f"未知工具：{call['function']['name']}", []
     query = str(call["_args"].get("query") or "").strip()
     if not query:
         return "搜索失败：query 不能为空", []
     try:
-        results = firecrawl_search(api_key, query, max_results)
+        results = search_web(web_settings, query)
     except UpstreamError as exc:
         return f"搜索失败：{exc.message}", []
     sources = [{"title": item["title"], "url": item["url"]} for item in results]
@@ -2808,8 +3189,7 @@ def run_tool_loop(
     effort: str,
     tools: list[dict] | None,
     web_enabled: bool,
-    web_api_key: str,
-    web_max_results: int,
+    web_settings: dict,
     memory_enabled: bool,
     current_conversation_id: str,
     emit,
@@ -2890,7 +3270,7 @@ def run_tool_loop(
                     assistant["status"] = f"正在联网搜索：{query}"
                     emit("status", {"message": assistant["status"]})
                     try:
-                        search_results = firecrawl_search(web_api_key, query, web_max_results)
+                        search_results = search_web(web_settings, query)
                     except UpstreamError as exc:
                         finish_tool_event(assistant, emit, tool_index, 0, f"搜索失败：{exc.message}")
                         emit("notice", {"message": f"搜索失败：{exc.message}"})
@@ -2951,7 +3331,7 @@ def run_tool_loop(
                     error_text = "联网搜索未开启"
                     web_disabled_hit = True
                 else:
-                    text, sources = execute_web_tool(item, web_api_key, web_max_results)
+                    text, sources = execute_web_tool(item, web_settings)
                     if text.startswith("搜索失败"):
                         error_text = text
                         emit("notice", {"message": text})
@@ -3183,7 +3563,8 @@ INDEX_HTML = r'''
 <meta name="theme-color" content="#090b0d">
 <title>小小肥鱼</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" onerror="this.onerror=null;this.href='https://cdn.bootcdn.net/ajax/libs/KaTeX/0.16.11/katex.min.css';">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230b0e10'/%3E%3Cpath d='M32 11l4.8 15.2L52 31l-15.2 4.8L32 51l-4.8-15.2L12 31l15.2-4.8z' fill='%2378a9ff'/%3E%3C/svg%3E">
+<link rel="icon" type="image/png" href="__FAVICON_DATA_URL__">
+<link rel="apple-touch-icon" href="__FAVICON_DATA_URL__">
 <style>
 :root {
   color-scheme: dark;
@@ -3195,6 +3576,7 @@ INDEX_HTML = r'''
   --line: rgba(222, 232, 246, .075);
   --line-strong: rgba(222, 232, 246, .13);
   --text: #eef2f8;
+  --brand-icon: url("__APP_ICON_DATA_URL__");
   --text-soft: #c4cbd6;
   --muted: #8b94a3;
   --faint: #5d6675;
@@ -3265,12 +3647,10 @@ a:hover { text-decoration: underline; }
 }
 .brand { display: flex; align-items: center; gap: 11px; padding: 3px 8px 20px; }
 .brand-mark {
-  width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center;
-  border-radius: 12px; color: #0a1424;
-  background: linear-gradient(145deg, #d7e6ff 0%, var(--accent) 52%, #4f7fd6 100%);
+  width: 38px; height: 38px; flex: 0 0 38px;
+  border-radius: 12px; background: #dbe6fb var(--brand-icon) center / cover no-repeat;
   box-shadow: 0 0 0 1px rgba(120,169,255,.25), 0 8px 24px rgba(82,128,220,.12);
 }
-.brand-mark svg { width: 22px; height: 22px; }
 .brand-name { font-size: 15px; font-weight: 650; letter-spacing: .01em; line-height: 1.3; }
 .brand-sub { margin-top: 1px; color: var(--faint); font-family: var(--mono); font-size: 8.5px; letter-spacing: .22em; }
 .nav-list { display: flex; flex-direction: column; gap: 3px; }
@@ -3403,13 +3783,12 @@ a:hover { text-decoration: underline; }
 /* ---------- empty state ---------- */
 .empty-state { width: min(100%, 780px); min-height: 100%; margin: 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px 16px 70px; text-align: center; }
 .hero-mark {
-  position: relative; width: 66px; height: 66px; display: grid; place-items: center;
-  margin-bottom: 22px; border: 1px solid rgba(120,169,255,.2); border-radius: 21px;
-  color: var(--accent); background: radial-gradient(circle at 42% 35%, rgba(120,169,255,.17), rgba(120,169,255,.035));
-  box-shadow: 0 0 50px rgba(120,169,255,.08), inset 0 0 20px rgba(120,169,255,.04);
+  position: relative; width: 66px; height: 66px;
+  margin-bottom: 22px; border: 1px solid rgba(120,169,255,.24); border-radius: 21px;
+  background: #dbe6fb var(--brand-icon) center / cover no-repeat;
+  box-shadow: 0 0 50px rgba(120,169,255,.13), inset 0 0 20px rgba(120,169,255,.04);
 }
 .hero-mark::after { content: ""; position: absolute; inset: -12px; border: 1px solid rgba(120,169,255,.055); border-radius: 29px; }
-.hero-mark svg { width: 32px; height: 32px; }
 .hero-title { margin: 0; color: var(--text); font-size: clamp(23px, 3vw, 31px); font-weight: 570; letter-spacing: -.035em; line-height: 1.3; }
 .hero-title em { color: var(--accent); font-style: normal; font-weight: 620; }
 .hero-sub { max-width: 530px; margin: 12px 0 0; color: var(--muted); font-size: 13px; line-height: 1.8; }
@@ -3445,11 +3824,10 @@ a:hover { text-decoration: underline; }
 .msg-time { margin-top: 6px; color: var(--faint); font-family: var(--mono); font-size: 9px; letter-spacing: .02em; }
 .message.assistant { display: grid; grid-template-columns: 29px minmax(0, 1fr); gap: 12px; }
 .assistant-avatar {
-  width: 29px; height: 29px; display: grid; place-items: center; margin-top: 1px;
+  width: 29px; height: 29px; margin-top: 1px;
   border: 1px solid rgba(120,169,255,.19); border-radius: 9px;
-  background: rgba(120,169,255,.07); color: var(--accent);
+  background: #dbe6fb var(--brand-icon) center / cover no-repeat;
 }
-.assistant-avatar svg { width: 16px; height: 16px; }
 .assistant-body { min-width: 0; }
 .assistant-head { display: flex; align-items: baseline; gap: 9px; min-height: 24px; margin-bottom: 5px; }
 .assistant-name { color: var(--text-soft); font-size: 12px; font-weight: 600; letter-spacing: .01em; }
@@ -3923,7 +4301,6 @@ a:hover { text-decoration: underline; }
   .user-bubble { max-width: 88%; }
   .message.assistant { grid-template-columns: 25px minmax(0, 1fr); gap: 9px; }
   .assistant-avatar { width: 25px; height: 25px; border-radius: 8px; }
-  .assistant-avatar svg { width: 14px; height: 14px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
@@ -3950,8 +4327,7 @@ a:hover { text-decoration: underline; }
 </head>
 <body>
 <svg class="sr-only" aria-hidden="true" focusable="false">
-  <symbol id="i-spark" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2.2l2.15 6.65L20.8 11l-6.65 2.15L12 19.8l-2.15-6.65L3.2 11l6.65-2.15L12 2.2z"/></symbol>
-  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.7 7.7 0 0 1-8 7.4 9.4 9.4 0 0 1-3.3-.6L4 20l1.7-4.2A7.1 7.1 0 0 1 4 11.5 7.7 7.7 0 0 1 12 4a7.7 7.7 0 0 1 8 7.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.7 7.7 0 0 1-8 7.4 9.4 9.4 0 0 1-3.3-.6L4 20l1.7-4.2A7.1 7.1 0 0 1 4 11.5 7.7 7.7 0 0 1 12 4a7.7 7.7 0 0 1 8 7.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M8 14v6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4.8c0-.4.4-.8.8-.8h4.4c.4 0 .8.4.8.8V7M6.5 7l.8 12.2c0 .4.4.8.8.8h7.8c.4 0 .8-.4.8-.8L17.5 7M10 11v5M14 11v5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -3981,7 +4357,7 @@ a:hover { text-decoration: underline; }
 <div class="app-shell">
   <aside class="sidebar" id="sidebar">
     <div class="brand">
-      <div class="brand-mark"><svg><use href="#i-spark"></use></svg></div>
+      <div class="brand-mark" aria-hidden="true"></div>
       <div>
         <div class="brand-name">小小肥鱼</div>
         <div class="brand-sub">LOCAL AGENT</div>
@@ -4029,7 +4405,7 @@ a:hover { text-decoration: underline; }
     <section class="page chat-page" id="chatPage">
       <div class="chat-scroll" id="chatScroll">
         <div class="empty-state" id="emptyState">
-          <div class="hero-mark"><svg><use href="#i-spark"></use></svg></div>
+          <div class="hero-mark" aria-hidden="true"></div>
           <h1 class="hero-title">你好，我是<em>小小肥鱼</em></h1>
           <p class="hero-sub">一个在本地运行、只连接你自己的模型供应商的轻量 Agent。历史对话保存在项目文件夹里，刷新或重启都不会丢。</p>
           <div class="suggestions">
@@ -4061,7 +4437,7 @@ a:hover { text-decoration: underline; }
             <div class="composer-tools">
               <button class="attach-btn" id="fileBtn" type="button" aria-label="添加文件" title="添加 PDF / PowerPoint / Word / 文本文件"><svg><use href="#i-file"></use></svg></button>
               <button class="attach-btn" id="attachBtn" type="button" aria-label="添加图片" title="添加图片（需模型支持视觉）"><svg><use href="#i-image"></use></svg></button>
-              <button class="attach-btn" id="webSearchBtn" type="button" aria-label="联网搜索" title="联网搜索（需先配置 Firecrawl）"><svg><use href="#i-globe"></use></svg></button>
+              <button class="attach-btn" id="webSearchBtn" type="button" aria-label="联网搜索" title="联网搜索（在设置中选择供应商）"><svg><use href="#i-globe"></use></svg></button>
               <div class="composer-hint" id="composerHint"><kbd>Enter</kbd> 发送 <span class="sep">·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</div>
             </div>
             <div class="context-bar hidden" id="contextBar">
@@ -4202,7 +4578,7 @@ a:hover { text-decoration: underline; }
             <div>
               <div class="eyebrow">WEB SEARCH</div>
               <h1>联网搜索</h1>
-              <p>使用 Firecrawl 搜索网页并读取正文。只有输入框的联网按钮开启且模型判断需要时才会搜索。</p>
+              <p>选择用于对话的搜索供应商。打开输入框的联网按钮后，模型可按需搜索。</p>
             </div>
           </div>
           <section class="settings-card">
@@ -4210,9 +4586,12 @@ a:hover { text-decoration: underline; }
               <div><strong>启用联网搜索</strong><span>关闭后输入框按钮不可用，也不会向模型发送搜索工具。</span></div>
               <label class="switch"><input type="checkbox" id="webEnabledToggle"><span></span></label>
             </div>
+            <label class="field"><span>搜索供应商</span><select class="input" id="webProviderSelect"><option value="firecrawl">Firecrawl</option><option value="anysearch">AnySearch</option></select></label>
             <label class="field"><span>Firecrawl API Key</span><input class="input" id="firecrawlKey" type="password" autocomplete="off" placeholder="fc-..."></label>
             <div class="settings-hint" id="firecrawlKeyHint"></div>
-            <label class="field"><span>每次搜索结果数 <small>1–50，默认 10</small></span><input class="input" id="webMaxResults" type="number" min="1" max="50" value="10"></label>
+            <label class="field"><span>AnySearch API Key <small>可选</small></span><input class="input" id="anysearchKey" type="password" autocomplete="off" placeholder="留空可使用匿名额度"></label>
+            <div class="settings-hint" id="anysearchKeyHint"></div>
+            <label class="field"><span>每次搜索结果数 <small id="webResultLimit">1–50，默认 10</small></span><input class="input" id="webMaxResults" type="number" min="1" max="50" value="10"></label>
             <div style="margin-top:16px"><button class="primary-btn" id="saveWebSettingsBtn" type="button">保存搜索设置</button></div>
           </section>
         </div>
@@ -4371,6 +4750,10 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     webSearchBtn: $("#webSearchBtn"),
     webSettingsPanel: $("#webSettingsPanel"),
     webEnabledToggle: $("#webEnabledToggle"),
+    webProviderSelect: $("#webProviderSelect"),
+    webResultLimit: $("#webResultLimit"),
+    anysearchKey: $("#anysearchKey"),
+    anysearchKeyHint: $("#anysearchKeyHint"),
     firecrawlKey: $("#firecrawlKey"),
     firecrawlKeyHint: $("#firecrawlKeyHint"),
     webMaxResults: $("#webMaxResults"),
@@ -4958,17 +5341,27 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     }
   }
 
+  function updateWebResultLimit() {
+    const limit = el.webProviderSelect.value === "anysearch" ? 10 : 50;
+    el.webMaxResults.max = String(limit);
+    el.webResultLimit.textContent = `1–${limit}，默认 10`;
+    if (Number(el.webMaxResults.value) > limit) el.webMaxResults.value = String(limit);
+  }
+
   function renderWebSettings() {
     if (!el.webEnabledToggle) return;
     el.webEnabledToggle.checked = Boolean(state.webSettings.enabled);
+    el.webProviderSelect.value = state.webSettings.provider || "firecrawl";
     el.firecrawlKey.value = "";
-    el.firecrawlKey.placeholder = state.webSettings.configured
-      ? "已保存 " + (state.webSettings.key_hint || "Key") + "，留空则不修改"
-      : "fc-...";
-    el.firecrawlKeyHint.textContent = state.webSettings.configured
-      ? "已保存本地 Key，只写入 config.json，不会发送给模型。"
-      : "请填写 Firecrawl API Key 后再启用联网搜索。";
+    el.anysearchKey.value = "";
+    const firecrawlHint = state.webSettings.key_hint;
+    const anysearchHint = state.webSettings.anysearch_key_hint;
+    el.firecrawlKey.placeholder = firecrawlHint ? `已保存 ${firecrawlHint}，留空保留` : "fc-...";
+    el.anysearchKey.placeholder = anysearchHint ? `已保存 ${anysearchHint}，留空保留` : "留空可使用匿名额度";
+    el.firecrawlKeyHint.textContent = "使用 Firecrawl 时需要 API Key。";
+    el.anysearchKeyHint.textContent = "未配置 Key 时使用 AnySearch 的匿名额度。";
     el.webMaxResults.value = String(state.webSettings.max_results || 10);
+    updateWebResultLimit();
     updateWebSearchButton();
   }
 
@@ -4978,18 +5371,19 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     if (!usable) state.webSearchEnabled = false;
     el.webSearchBtn.classList.toggle("active", state.webSearchEnabled);
     el.webSearchBtn.setAttribute("aria-pressed", state.webSearchEnabled ? "true" : "false");
+    const provider = state.webSettings.provider === "anysearch" ? "AnySearch" : "Firecrawl";
     el.webSearchBtn.title = !state.webSettings.enabled
       ? "联网搜索已在设置中关闭"
       : !state.webSettings.configured
         ? "请先在设置中填写 Firecrawl API Key"
         : state.webSearchEnabled
-          ? "联网搜索已开启，再次点击关闭"
-          : "点击开启联网搜索（模型自主决定是否搜索）";
+          ? `联网搜索已开启（${provider}），再次点击关闭`
+          : `点击开启联网搜索（${provider}）`;
   }
 
   function toggleWebSearch() {
     if (!state.webSettings.enabled || !state.webSettings.configured) {
-      toast("请先在设置中启用联网搜索并填写 Firecrawl API Key", "error");
+      toast("请先在设置中启用联网搜索并配置所选供应商", "error");
       setRoute("settings");
       setSettingsTab("web");
       return;
@@ -5003,12 +5397,13 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
   async function saveWebSettings() {
     const enabled = Boolean(el.webEnabledToggle.checked);
     const apiKey = el.firecrawlKey.value.trim();
-    const maxResults = Math.max(1, Math.min(50, Number(el.webMaxResults.value) || 10));
+    const provider = el.webProviderSelect.value;
+    const maxResults = Math.max(1, Math.min(Number(el.webMaxResults.max), Math.trunc(Number(el.webMaxResults.value)) || 10));
     el.saveWebSettingsBtn.disabled = true;
     try {
       const data = await api("/api/settings/web", {
         method: "POST",
-        body: { enabled, api_key: apiKey, max_results: maxResults },
+        body: { enabled, provider, api_key: apiKey, anysearch_api_key: el.anysearchKey.value.trim(), max_results: maxResults },
       });
       state.webSettings = { enabled: false, configured: false, key_hint: "", max_results: 10, ...(data.web || {}) };
       const savedWeb = store.get("xxh.webSearch", "");
@@ -6549,7 +6944,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     if (content) meta.push(`<button class="msg-action" type="button" data-copy-message="${escapeHtml(uid)}">复制</button>`);
     return `
       <div class="message assistant" data-uid="${escapeHtml(uid)}">
-        <div class="assistant-avatar">${icon("i-spark")}</div>
+        <div class="assistant-avatar" aria-hidden="true"></div>
         <div class="assistant-body">
           <div class="assistant-head"><span class="assistant-name">小小肥鱼</span><span class="assistant-model">${escapeHtml(message.model_name || modelLabel || "")}</span></div>
           <details class="reasoning ${reasoning ? "" : "hidden"}" ${reasoning ? "" : "data-empty"}>
@@ -7733,6 +8128,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       toast("已恢复默认字体大小");
     });
     el.addProviderBtn.addEventListener("click", () => openProviderModal());
+    el.webProviderSelect.addEventListener("change", updateWebResultLimit);
     el.saveWebSettingsBtn.addEventListener("click", saveWebSettings);
     el.saveMemorySettingsBtn.addEventListener("click", saveMemorySettings);
     el.resetMemoryConversationPromptBtn.addEventListener("click", () => {
@@ -7984,6 +8380,8 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
 </html>
 '''
 
+INDEX_HTML = INDEX_HTML.replace("__APP_ICON_DATA_URL__", BRAND_ICON_DATA_URL).replace("__FAVICON_DATA_URL__", FAVICON_DATA_URL)
+
 
 class HarnessHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -8074,9 +8472,17 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 self._send_html()
                 return
             if path == "/favicon.ico":
-                self.send_response(204)
+                raw = base64.b64decode(FAVICON_DATA_URL.split(",", 1)[1])
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(raw)))
                 self._common_headers()
                 self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if path == "/api/health":
                 config = load_config()
@@ -8151,15 +8557,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 config = load_config()
                 web = (config.get("settings") or {}).get("web") or {}
-                key = str(web.get("api_key") or "")
-                self._send_json({
-                    "web": {
-                        "enabled": bool(web.get("enabled")),
-                        "configured": bool(key),
-                        "key_hint": ("••••" + key[-4:]) if key else "",
-                        "max_results": int(web.get("max_results") or WEB_SEARCH_DEFAULT_RESULTS),
-                    }
-                })
+                self._send_json({"web": public_web_settings(web)})
                 return
             if path == "/api/conversations/search":
                 query = parse_qs(urlparse(self.path).query)
@@ -8508,37 +8906,28 @@ class HarnessHandler(BaseHTTPRequestHandler):
         }})
 
     def _handle_save_web_settings(self, payload: dict) -> None:
-        api_key = str(payload.get("api_key") or "").strip()
         raw_enabled = payload.get("enabled")
         enabled = raw_enabled is True or str(raw_enabled).lower() in ("1", "true", "yes")
-        try:
-            max_results = int(payload.get("max_results") or WEB_SEARCH_DEFAULT_RESULTS)
-        except (TypeError, ValueError):
-            max_results = WEB_SEARCH_DEFAULT_RESULTS
-        max_results = max(1, min(WEB_SEARCH_MAX_RESULTS, max_results))
         with FILE_LOCK:
             config = load_config()
-            web = ((config.get("settings") or {}).get("web") or {})
-            existing = str(web.get("api_key") or "")
-            if payload.get("clear_key"):
-                api_key = ""
-            elif not api_key:
-                api_key = existing
-            if enabled and not api_key:
-                raise ApiError("开启联网搜索前请先填写 Firecrawl API Key", 400)
-            web["enabled"] = enabled
-            web["api_key"] = api_key
-            web["max_results"] = max_results
-            config.setdefault("settings", {})["web"] = web
+            web = config["settings"]["web"]
+            provider = payload.get("provider", public_web_settings(web)["provider"])
+            if provider not in ("firecrawl", "anysearch"):
+                raise ApiError("搜索供应商无效")
+            limit = ANYSEARCH_MAX_RESULTS if provider == "anysearch" else WEB_SEARCH_MAX_RESULTS
+            max_results = _coerce_int(payload.get("max_results", web.get("max_results")), WEB_SEARCH_DEFAULT_RESULTS)
+            web.update(enabled=enabled, provider=provider, max_results=max(1, min(limit, max_results)))
+            for field, clear_field in (("api_key", "clear_key"), ("anysearch_api_key", "clear_anysearch_key")):
+                api_key = str(payload.get(field) or "").strip()
+                if payload.get(clear_field) is True:
+                    web[field] = ""
+                elif api_key:
+                    web[field] = api_key
+            status = public_web_settings(web)
+            if enabled and not status["configured"]:
+                raise ApiError("开启 Firecrawl 搜索前请先填写 Firecrawl API Key")
             save_config(config)
-        self._send_json({
-            "web": {
-                "enabled": enabled,
-                "configured": bool(api_key),
-                "key_hint": ("••••" + api_key[-4:]) if api_key else "",
-                "max_results": max_results,
-            }
-        })
+        self._send_json({"web": status})
 
     def _handle_save_prompt(self, payload: dict) -> None:
         prompt_id = str(payload.get("id") or "").strip()
@@ -8790,14 +9179,13 @@ class HarnessHandler(BaseHTTPRequestHandler):
             config = load_config()
             app_settings = config.get("settings") or default_settings()
             web_settings = app_settings.get("web") or {}
-            web_api_key = str(web_settings.get("api_key") or "").strip()
             web_enabled = bool(web_search_enabled and web_settings.get("enabled"))
-            web_capable = bool(web_settings.get("enabled") and web_api_key)
+            web_capable = bool(web_settings.get("enabled") and public_web_settings(web_settings)["configured"])
             memory_settings = app_settings.get("memory") or {}
             memory_enabled = bool(memory_settings.get("enabled"))
             if web_search_enabled and not web_settings.get("enabled"):
                 raise ApiError("联网搜索尚未在设置中开启", 400)
-            if web_search_enabled and not web_api_key:
+            if web_search_enabled and not web_capable:
                 raise ApiError("请先在设置中填写 Firecrawl API Key", 400)
             provider = provider_by_id(config, provider_id)
             model_info = find_model(provider, model_id)
@@ -8954,8 +9342,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 effort=effort,
                 tools=tool_schema,
                 web_enabled=web_enabled,
-                web_api_key=web_api_key,
-                web_max_results=int(web_settings.get("max_results") or WEB_SEARCH_DEFAULT_RESULTS),
+                web_settings=web_settings,
                 memory_enabled=memory_enabled,
                 current_conversation_id=str(summary.get("id") or ""),
                 emit=self._emit_sse,

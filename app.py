@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import io
 import hashlib
 import json
@@ -46,7 +47,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 CONVERSATIONS_PATH = APP_DIR / "conversations.json"
 CONVERSATION_INDEX_PATH = APP_DIR / "conversation_index.json"
 CONVERSATION_CACHE_DIR = APP_DIR / "conversation_cache"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 BRAND_ICON_DATA_URL = (
     "data:image/webp;base64,"
     "UklGRhY7AABXRUJQVlA4IAo7AACQugCdASoAAQABPj0aikOiIaEVefYUIAPEoAzFZx299ZfOf0n5ce0ra/8H/fP1n7UO8Hqr6Zvh"
@@ -1648,6 +1649,14 @@ def _conversations_source_stamp() -> dict:
         return {}
 
 
+def conversation_list_item(summary: dict) -> dict:
+    return {
+        key: summary[key]
+        for key in ("id", "title", "model", "model_name", "created_at", "updated_at", "message_count", "archived")
+        if key in summary
+    }
+
+
 def _refresh_conversation_sidecars(conversations: list[dict]) -> None:
     index_path, cache_dir = _conversation_sidecar_paths()
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1676,11 +1685,29 @@ def _refresh_conversation_sidecars(conversations: list[dict]) -> None:
                 cache_path.unlink()
             except OSError:
                 pass
-    _atomic_write_json(index_path, {
-        "version": 1,
-        "source": _conversations_source_stamp(),
-        "items": records,
-    })
+    source = _conversations_source_stamp()
+    _atomic_write_json(index_path, {"version": 1, "source": source, "items": records})
+    _save_conversation_list(cache_dir, source, records)
+
+
+def _save_conversation_list(cache_dir: Path, source: dict, records: list[dict]) -> list[dict]:
+    items = [conversation_list_item(record) for record in records]
+    items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+    _atomic_write_json(cache_dir / "summaries.idx", {"source": source, "items": items})
+    return items
+
+
+def load_conversation_list() -> list[dict]:
+    _index_path, cache_dir = _conversation_sidecar_paths()
+    source = _conversations_source_stamp()
+    if not source:
+        return []
+    data = _read_json(cache_dir / "summaries.idx", {})
+    if isinstance(data, dict) and data.get("source") == source and isinstance(data.get("items"), list):
+        return data["items"]
+    records = load_conversation_index()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return _save_conversation_list(cache_dir, source, records)
 
 
 def load_conversation_index() -> list[dict]:
@@ -1697,15 +1724,11 @@ def load_conversation_index() -> list[dict]:
 
 def load_conversation_by_id(conversation_id: str) -> dict | None:
     wanted = str(conversation_id or "")
-    index_items = load_conversation_index()
-    record = next((item for item in index_items if str(item.get("id") or "") == wanted), None)
-    if record:
-        _index_path, cache_dir = _conversation_sidecar_paths()
-        cache_path = cache_dir / str(record.get("cache_file") or "")
-        if cache_path.exists():
-            data = _read_json(cache_path, None)
-            if isinstance(data, dict):
-                return data
+    if not any(item.get("id") == wanted for item in load_conversation_list()):
+        return None
+    data = _read_json(_conversation_cache_path(wanted), None)
+    if isinstance(data, dict) and data.get("id") == wanted:
+        return data
     conversations = load_conversations()
     _refresh_conversation_sidecars(conversations)
     conv = next((item for item in conversations if item.get("id") == wanted), None)
@@ -1732,12 +1755,18 @@ def search_conversation_index(query: str, limit: int = 80) -> list[dict]:
                 source = search_text
         if not match_type:
             continue
-        result = {key: value for key, value in item.items() if key not in ("search_text", "cache_file", "fingerprint")}
-        result["match_type"] = match_type
-        result["snippet"] = _search_snippet(source, needle)
-        results.append(result)
-    results.sort(key=lambda item: (1 if item.get("match_type") == "标题" else 0, item.get("updated_at") or ""), reverse=True)
-    return results[:max(1, min(200, int(limit or 80)))]
+        results.append((match_type, item, source))
+    results.sort(key=lambda match: (match[0] == "标题", match[1].get("updated_at") or ""), reverse=True)
+    return [
+        {
+            "id": item.get("id"),
+            "title": item.get("title"),
+            "archived": bool(item.get("archived")),
+            "match_type": match_type,
+            "snippet": _search_snippet(source, needle),
+        }
+        for match_type, item, source in results[:max(1, min(200, int(limit or 80)))]
+    ]
 
 
 def _search_snippet(text: str, query: str, radius: int = 80) -> str:
@@ -3199,6 +3228,14 @@ def run_tool_loop(
     active_tools = tools
     disabled_notice_sent = False
     for round_index in range(TOOL_MAX_ROUNDS + 1):
+        final_round = round_index == TOOL_MAX_ROUNDS
+        if final_round:
+            active_tools = None
+            active.append({
+                "role": "system",
+                "content": "本轮工具调用已达上限。请根据已有结果直接回答用户的问题，引用用到的来源，并说明哪些内容仍无法确认。不要继续调用工具或输出工具调用代码。",
+            })
+        content_before_round = assistant["content"]
         pending: list[dict] = []
         round_content: list[str] = []
         round_reasoning: list[str] = []
@@ -3234,9 +3271,17 @@ def run_tool_loop(
         finally:
             events.close()
 
+        round_text = "".join(round_content)
+        tool_markup = contains_tool_markup(round_text)
+        if final_round:
+            if tool_markup:
+                assistant["content"] = content_before_round
+                emit("replace_content", {"content": content_before_round})
+            if tool_markup or not round_text.strip():
+                raise UpstreamError("已达到本轮工具调用上限，模型未能根据已有结果生成正文")
+            return
+
         if not pending:
-            round_text = "".join(round_content)
-            tool_markup = contains_tool_markup(round_text)
             if tool_markup:
                 assistant["content"] = ""
                 emit("replace_content", {"content": ""})
@@ -3290,9 +3335,6 @@ def run_tool_loop(
                     emit("status", {"message": assistant["status"]})
                     continue
             return
-
-        if round_index >= TOOL_MAX_ROUNDS:
-            raise UpstreamError("工具调用次数超过限制，已停止本次回答")
 
         calls = normalize_tool_calls(pending)
         active.append({
@@ -4124,7 +4166,6 @@ a:hover { text-decoration: underline; }
 .archive-item:hover { border-color: var(--line-strong); }
 .archive-item-main { flex: 1; min-width: 0; }
 .archive-title { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; }
-.archive-preview { margin-top: 3px; overflow: hidden; color: var(--muted); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
 .archive-meta { margin-top: 5px; color: var(--faint); font-family: var(--mono); font-size: 9px; }
 .archive-actions { flex: 0 0 auto; display: flex; gap: 6px; }
 .archive-actions .secondary-btn { min-height: 30px; padding: 0 10px; font-size: 11px; }
@@ -4861,6 +4902,8 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  let conversationRequest = null;
+
   async function api(path, options = {}) {
     const init = { cache: "no-store", ...options };
     init.headers = { Accept: "application/json", ...(options.headers || {}) };
@@ -4872,6 +4915,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     try {
       response = await fetch(path, init);
     } catch (error) {
+      if (init.signal?.aborted) throw error;
       throw new Error("无法连接本地服务，请确认 app.py 仍在运行");
     }
     const text = await response.text();
@@ -5325,6 +5369,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
   async function loadWebSettings(options = {}) {
     try {
       const data = await api("/api/settings");
+      state.memorySettings.enabled = Boolean(data.memory_enabled);
       state.webSettings = { enabled: false, configured: false, key_hint: "", max_results: 10, ...(data.web || {}) };
       const savedWeb = store.get("xxh.webSearch", "");
       if (!state.webSettings.enabled || !state.webSettings.configured) {
@@ -5872,7 +5917,6 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
         <div class="archive-item" data-archive-id="${escapeHtml(conv.id)}">
           <div class="archive-item-main">
             <div class="archive-title">${escapeHtml(conv.title || "新对话")}</div>
-            <div class="archive-preview">${escapeHtml(conv.preview || "（无预览）")}</div>
             <div class="archive-meta">${escapeHtml(metaParts.join(" · "))}</div>
           </div>
           <div class="archive-actions">
@@ -5905,7 +5949,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
           (job) => job.conversationId && job.conversationId === conv.id
         );
         html.push(`
-          <div class="history-item${active}" data-conv-id="${escapeHtml(conv.id)}" role="button" tabindex="0" title="${escapeHtml(conv.preview || conv.title)}">
+          <div class="history-item${active}" data-conv-id="${escapeHtml(conv.id)}" role="button" tabindex="0" title="${escapeHtml(conv.title || "新对话")}">
             <span class="history-title">${escapeHtml(conv.title || "新对话")}${generating ? '<i class="history-live"></i>' : ""}</span>
             <span class="history-meta">${escapeHtml(meta)}</span>
             <span class="history-edit" data-rename-conv="${escapeHtml(conv.id)}" role="button" tabindex="-1" title="重命名对话">${icon("i-edit")}</span>
@@ -5936,7 +5980,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
         setPageMeta("CONVERSATION", "新对话");
       }
       toast("已归档，可在设置 → 归档中删除");
-      await Promise.all([loadConversations(), loadArchivedConversations({ silent: true })]);
+      await loadConversations();
     } catch (error) {
       toast(error.message, "error");
     }
@@ -6099,29 +6143,41 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     const input = $("#chatSearchInput", el.modalRoot);
     const results = $("#chatSearchResults", el.modalRoot);
     let timer = null;
-    let sequence = 0;
+    let request = null;
+    let requestedQuery = "";
     const runSearch = async () => {
       const query = input.value.trim();
-      const current = ++sequence;
+      if (!input.isConnected || (query && query === requestedQuery)) return;
+      request?.abort();
+      requestedQuery = query;
       if (!query) {
         results.innerHTML = '<div class="memory-index-empty">输入关键词开始搜索。</div>';
         return;
       }
+      const controller = new AbortController();
+      request = controller;
       results.innerHTML = '<div class="memory-index-empty">正在搜索…</div>';
       try {
-        const data = await api(`/api/conversations/search?q=${encodeURIComponent(query)}`);
-        if (current !== sequence) return;
+        const data = await api(`/api/conversations/search?q=${encodeURIComponent(query)}`, { signal: controller.signal });
+        if (controller.signal.aborted || !input.isConnected) return;
         const items = data.results || [];
         results.innerHTML = items.length
           ? items.map((item) => `<button class="chat-search-result" type="button" data-search-open="${escapeHtml(item.id)}" data-search-archived="${item.archived ? "1" : "0"}"><span class="chat-search-result-head"><strong>${escapeHtml(item.title || "对话")}</strong><small>${escapeHtml(item.match_type || "")}${item.archived ? " · 已归档" : ""}</small></span><span class="chat-search-result-snippet">${escapeHtml(item.snippet || "")}</span></button>`).join("")
           : '<div class="memory-index-empty">没有找到匹配的对话。</div>';
       } catch (error) {
-        if (current === sequence) results.innerHTML = `<div class="form-error">${escapeHtml(error.message)}</div>`;
+        if (controller.signal.aborted || !input.isConnected) return;
+        requestedQuery = "";
+        results.innerHTML = `<div class="form-error">${escapeHtml(error.message)}</div>`;
       }
     };
     input.addEventListener("input", () => {
       clearTimeout(timer);
-      timer = window.setTimeout(runSearch, 180);
+      if (input.value.trim() !== requestedQuery) {
+        request?.abort();
+        requestedQuery = "";
+      }
+      if (!input.value.trim()) runSearch();
+      else timer = window.setTimeout(runSearch, 400);
     });
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
@@ -6143,11 +6199,13 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     window.setTimeout(() => input.focus(), 30);
   }
 
-  async function openConversation(convId) {
-    state.autoScroll = true;
-    state.lastScrollTop = 0;
+  async function openConversation(convId, { refresh = false } = {}) {
+    conversationRequest?.abort();
+    conversationRequest = null;
     const job = jobForConversation(convId);
     if (job) {
+      state.autoScroll = true;
+      state.lastScrollTop = 0;
       state.currentId = convId;
       if (job.conversation) state.current = { ...job.conversation };
       state.messages = job.messages;
@@ -6163,9 +6221,18 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       requestAnimationFrame(() => scrollToBottom(false));
       return;
     }
+    if (!refresh && state.currentId === convId) {
+      setRoute("chat");
+      return;
+    }
+    const controller = new AbortController();
+    conversationRequest = controller;
     try {
-      const data = await api(`/api/conversations/${encodeURIComponent(convId)}`);
+      const data = await api(`/api/conversations/${encodeURIComponent(convId)}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       const conv = data.conversation;
+      state.autoScroll = true;
+      state.lastScrollTop = 0;
       clearAttachments();
       state.current = conv;
       state.currentId = conv.id;
@@ -6181,12 +6248,14 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       closeMobileSidebar();
       requestAnimationFrame(() => scrollToBottom(false));
     } catch (error) {
-      toast(error.message, "error");
-      await loadConversations({ silent: true });
+      if (!controller.signal.aborted) toast(error.message, "error");
+    } finally {
+      if (conversationRequest === controller) conversationRequest = null;
     }
   }
 
   function newChat() {
+    conversationRequest?.abort();
     state.currentId = null;
     state.current = null;
     state.messages = [];
@@ -6216,6 +6285,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     el.navChat.classList.toggle("active", next === "chat");
     el.navSettings.classList.toggle("active", next === "settings");
     if (next === "settings") {
+      conversationRequest?.abort();
       setPageMeta("SETTINGS", "设置");
       renderProviderGrid();
       setSettingsTab(state.settingsTab);
@@ -7757,7 +7827,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
 
   function resyncConversation(convId = state.currentId) {
     if (!convId || currentJob() || convId !== state.currentId) return;
-    openConversation(convId);
+    openConversation(convId, { refresh: true });
   }
 
   async function streamAssistant(payload, assistant) {
@@ -7825,7 +7895,14 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
               applyConversationContext(event.conversation);
               setPageMeta("CONVERSATION", event.conversation.title || currentTitle());
             }
-            loadConversations({ silent: true });
+            if (!event.conversation.archived) {
+              const { id, title, created_at, updated_at, message_count } = event.conversation;
+              state.conversations = [
+                { id, title, created_at, updated_at, message_count },
+                ...state.conversations.filter((item) => item.id !== id),
+              ];
+              renderHistory();
+            }
             renderContextBar();
           }
           if (event.notice) {
@@ -8359,16 +8436,12 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     setupComposer();
     bindEvents();
     renderMessages();
-    await Promise.all([loadProviders(), loadPrompts(), loadWebSettings({ silent: true })]);
-    await loadMemory({ silent: true });
     await Promise.all([
       loadConversations(),
-      loadArchivedConversations({ silent: true }),
+      loadProviders(),
+      loadPrompts(),
+      loadWebSettings({ silent: true }),
     ]);
-    setPageMeta(
-      state.route === "settings" ? "SETTINGS" : "CONVERSATION",
-      state.route === "settings" ? "设置" : "新对话",
-    );
     updateSendAvailability();
     if (window.matchMedia("(min-width: 981px)").matches) el.composerInput.focus();
   }
@@ -8400,9 +8473,32 @@ class HarnessHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.close_connection = True
 
-    def _send_json(self, data, status: int = 200) -> None:
+    def _compress_response(self, raw: bytes) -> bytes:
+        self.send_header("Vary", "Accept-Encoding")
+        if len(raw) < 1024:
+            return raw
+        for encoding in self.headers.get("Accept-Encoding", "").split(","):
+            name, _, params = encoding.partition(";")
+            if name.strip().lower() != "gzip":
+                continue
+            quality = params.strip().lower().partition("=")
+            try:
+                if quality[0].strip() == "q" and not 0 < float(quality[2]) <= 1:
+                    return raw
+            except ValueError:
+                return raw
+            compressed = gzip.compress(raw, compresslevel=3, mtime=0)
+            if len(compressed) < len(raw):
+                self.send_header("Content-Encoding", "gzip")
+                return compressed
+            break
+        return raw
+
+    def _send_json(self, data, status: int = 200, *, compress: bool = False) -> None:
         raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
+        if compress:
+            raw = self._compress_response(raw)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
@@ -8419,6 +8515,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
     def _send_html(self) -> None:
         raw = INDEX_HTML.encode("utf-8")
         self.send_response(200)
+        raw = self._compress_response(raw)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
@@ -8556,8 +8653,11 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/settings":
                 config = load_config()
-                web = (config.get("settings") or {}).get("web") or {}
-                self._send_json({"web": public_web_settings(web)})
+                settings = config.get("settings") or {}
+                self._send_json({
+                    "web": public_web_settings(settings.get("web") or {}),
+                    "memory_enabled": bool((settings.get("memory") or {}).get("enabled")),
+                })
                 return
             if path == "/api/conversations/search":
                 query = parse_qs(urlparse(self.path).query)
@@ -8568,20 +8668,15 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     limit = 80
                 with FILE_LOCK:
                     results = search_conversation_index(needle, limit)
-                self._send_json({"results": results})
+                self._send_json({"results": results}, compress=True)
                 return
             if path == "/api/conversations":
                 query = parse_qs(urlparse(self.path).query)
                 want_archived = str(query.get("archived", ["0"])[0]).lower() in ("1", "true", "yes")
                 with FILE_LOCK:
-                    items = load_conversation_index()
-                summaries = [
-                    {key: value for key, value in item.items() if key not in ("search_text", "cache_file", "fingerprint")}
-                    for item in items
-                    if bool(item.get("archived")) == want_archived
-                ]
-                summaries.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
-                self._send_json({"conversations": summaries})
+                    items = load_conversation_list()
+                summaries = [item for item in items if bool(item.get("archived")) == want_archived]
+                self._send_json({"conversations": summaries}, compress=True)
                 return
             match = re.fullmatch(r"/api/conversations/([^/]+)", path)
             if match:
@@ -8590,7 +8685,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     conv = load_conversation_by_id(conv_id)
                 if not conv:
                     raise ApiError("对话不存在", 404)
-                self._send_json({"conversation": public_conversation(conv)})
+                self._send_json({"conversation": public_conversation(conv)}, compress=True)
                 return
             raise ApiError("页面不存在", 404)
         except ApiError as exc:

@@ -47,7 +47,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 CONVERSATIONS_PATH = APP_DIR / "conversations.json"
 CONVERSATION_INDEX_PATH = APP_DIR / "conversation_index.json"
 CONVERSATION_CACHE_DIR = APP_DIR / "conversation_cache"
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 BRAND_ICON_DATA_URL = (
     "data:image/webp;base64,"
     "UklGRhY7AABXRUJQVlA4IAo7AACQugCdASoAAQABPj0aikOiIaEVefYUIAPEoAzFZx299ZfOf0n5ce0ra/8H/fP1n7UO8Hqr6Zvh"
@@ -4018,6 +4018,10 @@ a:hover { text-decoration: underline; }
 .attach-btn { flex: 0 0 30px; width: 30px; height: 30px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 8px; background: rgba(255,255,255,.02); color: var(--faint); transition: .15s ease; }
 .attach-btn:hover:not(:disabled) { color: var(--text-soft); border-color: var(--line-strong); background: rgba(255,255,255,.05); }
 .attach-btn svg { width: 15px; height: 15px; }
+.camera-btn { display: none; }
+@media (any-pointer: coarse) { .camera-btn { display: grid; } }
+.camera-preview { display: block; width: 100%; max-height: 52dvh; object-fit: contain; border-radius: 10px; background: #080a0d; }
+.camera-status { min-height: 1.4em; margin: 8px 0; color: var(--text-soft); font-size: 12px; }
 .attach-btn.active { color: #0b1524; border-color: rgba(120,169,255,.6); background: var(--accent); }
 .attach-btn.active svg { color: #0b1524; }
 .settings-card { padding: 18px; border: 1px solid var(--line); border-radius: 15px; background: linear-gradient(150deg, rgba(255,255,255,.03), rgba(255,255,255,.012)); }
@@ -4388,6 +4392,7 @@ a:hover { text-decoration: underline; }
   <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M10.2 6.8A9.8 9.8 0 0 1 12 6.5c5.8 0 9 5.5 9 5.5a16 16 0 0 1-2.2 2.9M6.4 7.8A16.8 16.8 0 0 0 3 12s3.2 5.5 9 5.5c1 0 2-.2 2.8-.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.2 2 5 13h5.6L9.8 22 19 10.5h-5.9L13.2 2Z" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M8 6.5 9.5 4h5L16 6.5h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.3" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
   <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8.5" cy="9.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m4.5 17 5.2-5.2 3.4 3.4 2.4-2.4 4 4.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4 12h16M12 3.8c2.1 2.3 3.1 5.1 3.1 8.2s-1 5.9-3.1 8.2c-2.1-2.3-3.1-5.1-3.1-8.2S9.9 6.1 12 3.8Z" fill="none" stroke="currentColor" stroke-width="1.4"/></symbol>
   <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6V3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M14 3v4h4M9 12h6M9 16h6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
@@ -4478,6 +4483,7 @@ a:hover { text-decoration: underline; }
             <div class="composer-tools">
               <button class="attach-btn" id="fileBtn" type="button" aria-label="添加文件" title="添加 PDF / PowerPoint / Word / 文本文件"><svg><use href="#i-file"></use></svg></button>
               <button class="attach-btn" id="attachBtn" type="button" aria-label="添加图片" title="添加图片（需模型支持视觉）"><svg><use href="#i-image"></use></svg></button>
+              <button class="attach-btn camera-btn" id="cameraBtn" type="button" aria-label="拍照" title="拍照"><svg><use href="#i-camera"></use></svg></button>
               <button class="attach-btn" id="webSearchBtn" type="button" aria-label="联网搜索" title="联网搜索（在设置中选择供应商）"><svg><use href="#i-globe"></use></svg></button>
               <div class="composer-hint" id="composerHint"><kbd>Enter</kbd> 发送 <span class="sep">·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> 换行</div>
             </div>
@@ -4490,6 +4496,7 @@ a:hover { text-decoration: underline; }
             <button class="send-btn" id="sendBtn" type="submit" aria-label="发送"><svg><use href="#i-send"></use></svg></button>
           </div>
           <input class="sr-only" id="imageInput" type="file" accept="image/*" multiple>
+          <input class="sr-only" id="cameraInput" type="file" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">
           <input class="sr-only" id="fileInput" type="file" accept=".pdf,.ppt,.pptx,.doc,.docx,.txt,.md,.markdown,.csv,.json" multiple>
         </form>
       </div>
@@ -4786,6 +4793,8 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     stopBtn: $("#stopBtn"),
     attachBtn: $("#attachBtn"),
     imageInput: $("#imageInput"),
+    cameraBtn: $("#cameraBtn"),
+    cameraInput: $("#cameraInput"),
     fileBtn: $("#fileBtn"),
     fileInput: $("#fileInput"),
     webSearchBtn: $("#webSearchBtn"),
@@ -5673,12 +5682,16 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     }
   }
 
+  let releaseCamera = null;
+
   function showModal(html) {
+    releaseCamera?.();
     el.modalRoot.innerHTML = `<div class="modal-backdrop" data-modal-backdrop>${html}</div>`;
     state.modalOpen = true;
   }
 
   function closeModal() {
+    releaseCamera?.();
     el.modalRoot.innerHTML = "";
     state.modalOpen = false;
   }
@@ -7524,6 +7537,85 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     }
   }
 
+  async function openCamera() {
+    showModal(`
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cameraTitle">
+        <div class="modal-head">
+          <h2 class="modal-title" id="cameraTitle">拍照</h2>
+          <button class="modal-close" type="button" data-modal-close aria-label="关闭">${icon("i-close")}</button>
+        </div>
+        <video class="camera-preview hidden" muted playsinline autoplay></video>
+        <p class="camera-status" role="status">正在打开相机，请允许浏览器访问相机…</p>
+        <div class="modal-actions">
+          <button class="secondary-btn" type="button" data-native-camera>用系统相机</button>
+          <button class="primary-btn" type="button" data-take-photo disabled>拍照并添加</button>
+        </div>
+      </div>`);
+    const video = $(".camera-preview", el.modalRoot);
+    const status = $(".camera-status", el.modalRoot);
+    const take = $("[data-take-photo]", el.modalRoot);
+    const native = $("[data-native-camera]", el.modalRoot);
+    let stream = null;
+    const release = () => {
+      releaseCamera = null;
+      stream?.getTracks().forEach((track) => track.stop());
+      video.srcObject = null;
+    };
+    releaseCamera = release;
+    native.addEventListener("click", () => {
+      closeModal();
+      el.cameraInput.click();
+    });
+    take.addEventListener("click", () => {
+      if (!video.videoWidth || !video.videoHeight) return;
+      const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(video.videoWidth, video.videoHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      take.disabled = true;
+      try {
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          if (releaseCamera !== release) return;
+          closeModal();
+          if (blob) addImageFiles([new File([blob], "photo.jpg", { type: "image/jpeg" })]);
+          else toast("照片读取失败，请重拍或使用系统相机", "error");
+        }, "image/jpeg", 0.92);
+      } catch (_) {
+        closeModal();
+        toast("照片读取失败，请重拍或使用系统相机", "error");
+      }
+    });
+    if (!navigator.mediaDevices?.getUserMedia) {
+      status.textContent = "当前页面无法直接打开相机，请尝试用系统相机。";
+      return;
+    }
+    try {
+      const result = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: "environment" } },
+      });
+      if (releaseCamera !== release) {
+        result.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      stream = result;
+      video.srcObject = stream;
+      video.classList.remove("hidden");
+      await video.play();
+      if (releaseCamera !== release) return;
+      take.disabled = false;
+      status.textContent = "拍好后会先加入附件，不会自动发送。";
+    } catch (error) {
+      if (releaseCamera !== release) return;
+      release();
+      video.classList.add("hidden");
+      status.textContent = error?.name === "NotAllowedError"
+        ? "没有相机权限。可在浏览器中允许此网站使用相机，或尝试用系统相机。"
+        : "无法打开相机，请尝试用系统相机。";
+    }
+  }
+
   async function extractFileAttachment(file) {
     if (file.size > 25 * 1024 * 1024) throw new Error(`${file.name} 超过 25 MB`);
     let response;
@@ -7736,6 +7828,15 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       }
     });
     el.attachBtn.addEventListener("click", () => el.imageInput.click());
+    el.cameraBtn.addEventListener("click", openCamera);
+    el.cameraInput.addEventListener("change", () => {
+      const files = Array.from(el.cameraInput.files || []);
+      el.cameraInput.value = "";
+      addImageFiles(files);
+    });
+    window.addEventListener("pagehide", () => {
+      if (releaseCamera) closeModal();
+    });
     el.webSearchBtn.addEventListener("click", toggleWebSearch);
     el.imageInput.addEventListener("change", async () => {
       await addImageFiles(el.imageInput.files);
@@ -7853,7 +7954,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, web_search: Boolean(state.webSearchEnabled) }),
         signal: controller.signal,
       });
     } catch (error) {
@@ -8024,7 +8125,6 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
       provider_id: provider.id,
       model: model.id,
       prompt_id: state.currentId ? "" : state.promptSelection,
-      web_search: Boolean(state.webSearchEnabled),
       reasoning_effort: effort,
       message: text,
       images,

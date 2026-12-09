@@ -2,14 +2,14 @@
 
 > 单文件、本地运行、面向个人使用的 OpenAI 兼容多轮问答 Agent。
 >
-> 本文档面向后续维护、排障和交接。涉及 `config.json`、`conversations.json`、`memory.json` 时，请先备份再修改。
+> 本文档面向后续维护、排障和交接。涉及 `config.json`、`conversations.sqlite3`、`memory.json` 时，请先备份再修改。
 
 ---
 
 ## 仓库版本
 
-- 当前程序版本：1.3.3
-- 历史版本：通过 Git 提交历史查看 1.0–1.3.2
+- 当前程序版本：1.3.4
+- 历史版本：通过 Git 提交历史查看 1.0–1.3.3
 - 许可证：MIT License
 
 仓库根目录始终是当前版本，不再放置旧版目录。历史提交保留当时的程序源码和启动脚本；个人配置、API Key、对话记录、索引、缓存和长期记忆均不进入仓库。
@@ -82,7 +82,7 @@ http://127.0.0.1:8765
 
 ### 从 Git 仓库获取后首次运行
 
-仓库只包含 `app.py`、`README.md` 和 `启动.bat`，不包含个人运行数据。首次运行时缺少 `config.json`、`conversations.json` 和 `memory.json` 不影响启动；程序会使用空供应商列表和内置提示词。
+仓库不包含个人运行数据。首次运行时缺少 `config.json`、会话数据库和 `memory.json` 不影响启动；程序会创建空会话库，并使用空供应商列表和内置提示词。
 
 启动后进入设置页添加供应商、模型和 API Key。保存时只会在本机生成 `config.json`。配置、对话和记忆文件都只保留在本机，不应提交到仓库。
 
@@ -101,22 +101,19 @@ http://127.0.0.1:8765
 ├─ 启动.bat               # Windows 启动脚本
 ├─ README.md              # 本文档
 ├─ config.json            # 本机运行数据，不进入仓库
-├─ conversations.json     # 本机对话数据，不进入仓库
-├─ conversation_index.json # 本机历史索引，不进入仓库
-├─ conversation_cache/    # 本机会话缓存，不进入仓库
+├─ conversations.sqlite3 # 当前会话库，不进入仓库
+├─ conversations.json    # 旧版会话原文件，首次迁移后保留
 └─ memory.json            # 本机记忆数据，不进入仓库
 ```
 
 ### 重要说明
 
 - `app.py` 是单文件应用，后端、页面、CSS 和 JavaScript 全部内嵌。
-- `config.json`、`conversations.json`、`memory.json` 都是运行时数据，不属于源码。
-- `config.json` 中包含明文 API Key，禁止直接分享、提交到 Git 或上传云端。
-- `conversations.json` 可能包含图片/PDF 页面图片的 Base64 数据，文件会快速变大。
-- `conversation_index.json` 保存标题、元数据和可搜索正文；`conversation_cache/` 保存按会话拆分的完整副本。两者都包含私人数据。
-- 首页只请求未归档会话的标题清单和基本信息，服务端从 `conversation_cache/summaries.idx` 读取。点击会话才请求对应的正文和附件。归档和记忆数据在进入对应设置页后请求。
-- 历史搜索由服务端读取全文索引，仅返回匹配的标题和摘要，包含归档对话。浏览器支持时，首页与历史接口的大响应使用 gzip 传输。
-- 历史列表和搜索读取轻量索引，打开单个对话读取对应缓存文件，避免每次都解析完整大文件。
+- `config.json`、`conversations.sqlite3` 和 `memory.json` 都是私人运行数据；数据库运行时还可能有 `-wal` 和 `-shm` 文件。不要提交这些文件或分享带数据的项目目录。
+- 首页只查轻量的会话清单；点击会话才读取正文和附件。发问和保存回答只写对应的消息行。重命名、归档只写会话元数据。同一会话只允许一路生成，不同会话仍可并行。
+- 历史搜索在服务器按标题和逐条消息搜索（包括已归档会话和附件文字），只返回匹配摘要。记忆扫描先读元数据，再逐个读取需要整理的对话，跳过图片和附件原始数据。
+- **升级前先停旧版并备份数据。** 新版首次启动时，从同目录的 `conversations.json` 逐会话导入一个 SQLite 事务，不需要安装依赖，也不改写旧文件。旧的 `conversation_index.json` 和 `conversation_cache/` 不再使用。迁移期间不要同时启动旧版写入，并留出新库和 SQLite 日志的磁盘空间。可先运行 `python app.py --migrate-only` 完成导入，再启动服务。
+- 迁移成功后，新增记录只写 SQLite。备份请在停止程序后复制当前数据库（以及残留的 WAL，如有）和配置、记忆文件；旧 JSON 只反映迁移时点，直接切回旧版看不到迁移后新增的会话。
 
 ---
 
@@ -138,7 +135,7 @@ ThreadingHTTPServer
   └─ 记忆扫描与首轮自动标题
        │
        ├─ config.json
-       ├─ conversations.json
+       ├─ conversations.sqlite3
        └─ memory.json
 ```
 
@@ -339,7 +336,7 @@ ThreadingHTTPServer
 | 用户画像 | `memory.json.profile` | 长期稳定偏好，最多 2500 字；默认按 Markdown 分类整理，超长不截断 |
 | 对话索引 | `memory.json.conversations` | 全局、可搜索、可编辑的对话摘要；每条摘要最多 300 字 |
 | 检查状态 | `memory.json.reviews` | 防止无价值对话重复判断，记录失败重试 |
-| 对话快照 | `conversations.json[*].memory_snapshot` | 每个对话创建时冻结注入的系统记忆文本 |
+| 对话快照 | 会话元数据的 `memory_snapshot` | 每个对话创建时冻结注入的系统记忆文本 |
 
 记忆整理分两步：
 
@@ -604,7 +601,7 @@ ThreadingHTTPServer
 ### 敏感信息
 
 - `config.json` 中有明文 API Key。
-- `conversations.json`、`memory.json` 中有聊天内容和长期记忆。
+- `conversations.sqlite3`、旧 `conversations.json` 和 `memory.json` 中有聊天内容或长期记忆。
 - 项目没有加密、登录和访问控制。
 
 ### 安全边界
@@ -664,7 +661,7 @@ JSON 写入使用临时文件替换，但这不是备份替代品。
 项目中不再附带测试目录。手工测试必须使用临时数据目录，尤其禁止让测试脚本写正式：
 
 - `config.json`
-- `conversations.json`
+- `conversations.sqlite3` 和旧 `conversations.json`
 - `memory.json`
 
 历史事故：测试配置曾覆盖正式 `config.json`，导致供应商列表丢失。以后任何会调用 `save_config()` 的测试，都必须先重定向 `CONFIG_PATH` 到临时目录。
@@ -719,7 +716,7 @@ JSON 写入使用临时文件替换，但这不是备份替代品。
 - 没有本地 OCR。
 - 记忆扫描不是独立定时任务，只在新建对话或手动检查时触发。
 - KaTeX 依赖 CDN。
-- 图片和页面图片用 Base64 存入对话，长期使用会让 `conversations.json` 很大。
+- 图片和页面图片仍以 Base64 存入消息。SQLite 不再重写整个库，但打开特别大的单条会话仍需读取它的正文和附件。
 - 旧版 `.doc` 不支持。
 
 ---

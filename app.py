@@ -11,7 +11,7 @@
 
 数据文件（均位于本文件同目录）：
     config.json          供应商与 API Key（仅保存在本机）
-    conversations.json   历史对话
+    conversations.sqlite3   历史对话（旧 JSON 仅用于首次迁移）
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ import argparse
 import base64
 import gzip
 import io
-import hashlib
 import json
 import os
 import posixpath
@@ -28,6 +27,7 @@ import re
 import zipfile
 import xml.etree.ElementTree as ET
 import ssl
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,6 +35,7 @@ import threading
 import time
 import uuid
 import webbrowser
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,9 +46,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 CONVERSATIONS_PATH = APP_DIR / "conversations.json"
-CONVERSATION_INDEX_PATH = APP_DIR / "conversation_index.json"
-CONVERSATION_CACHE_DIR = APP_DIR / "conversation_cache"
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 BRAND_ICON_DATA_URL = (
     "data:image/webp;base64,"
     "UklGRhY7AABXRUJQVlA4IAo7AACQugCdASoAAQABPj0aikOiIaEVefYUIAPEoAzFZx299ZfOf0n5ce0ra/8H/fP1n7UO8Hqr6Zvh"
@@ -379,6 +378,7 @@ MAX_IMAGE_DATA_URL = 6_000_000
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_PDF_PAGES = 100
 FILE_LOCK = threading.RLock()
+ACTIVE_CHAT_JOBS: dict[str, object] = {}
 POWERPOINT_LOCK = threading.Lock()
 
 # 固定、无时间戳、无随机内容的系统提示词，是提高前缀缓存命中率的关键。
@@ -446,6 +446,7 @@ WEB_SEARCH_DEFAULT_RESULTS = 10
 WEB_RESULT_MARKDOWN_CHARS = 12_000
 WEB_TOTAL_CONTEXT_CHARS = 36_000
 TOOL_MAX_ROUNDS = 3
+STREAM_TRAILER_GRACE_SECONDS = 1.0
 DEFAULT_TOOL_INSTRUCTIONS = (
     "你可以使用工具获取外部信息。只有当问题需要实时、网络上才有的信息，或用户明确要求搜索时，才调用 web_search。"
     "普通问答、写作、代码和数学推导不要搜索。调用工具前不要让用户确认，直接使用；需要搜索时必须在本轮立即调用 web_search，不要只回复“我来查一下”然后结束。不要编造工具结果。"
@@ -618,18 +619,6 @@ def prompt_by_id(config: dict, prompt_id: str) -> dict | None:
         if str(prompt.get("id")) == prompt_id:
             return prompt
     return None
-
-
-def load_conversations() -> list[dict]:
-    data = _read_json(CONVERSATIONS_PATH, [])
-    if isinstance(data, dict):
-        data = data.get("conversations", [])
-    return data if isinstance(data, list) else []
-
-
-def save_conversations(conversations: list[dict]) -> None:
-    _atomic_write_json(CONVERSATIONS_PATH, conversations)
-    _refresh_conversation_sidecars(conversations)
 
 
 def normalize_base_url(value: str) -> str:
@@ -1600,173 +1589,289 @@ def public_conversation(conv: dict) -> dict:
     return result
 
 
-def _conversation_sidecar_paths() -> tuple[Path, Path]:
-    parent = CONVERSATIONS_PATH.parent.resolve()
-    if parent == APP_DIR.resolve():
-        return CONVERSATION_INDEX_PATH, CONVERSATION_CACHE_DIR
-    return parent / "conversation_index.json", parent / "conversation_cache"
+def _iter_legacy_conversations(path: Path):
+    """Decode one conversation at a time, without retaining the whole legacy file."""
+    decoder = json.JSONDecoder()
+    with path.open(encoding="utf-8-sig") as file:
+        buffer = ""
+        index = 0
+
+        def peek():
+            nonlocal buffer, index
+            while True:
+                while index < len(buffer) and buffer[index].isspace():
+                    index += 1
+                if index < len(buffer):
+                    return buffer[index]
+                buffer = file.read(65536)
+                index = 0
+                if not buffer:
+                    return ""
+
+        def take(char):
+            nonlocal index
+            if peek() != char:
+                raise ValueError(f"旧会话 JSON 格式错误：预期 {char!r}")
+            index += 1
+
+        def value():
+            nonlocal buffer, index
+            if not peek():
+                raise ValueError("旧会话 JSON 意外结束")
+            buffer = buffer[index:]
+            index = 0
+            size = 65536
+            while True:
+                try:
+                    result, end = decoder.raw_decode(buffer)
+                    # A scalar could end exactly at the buffer boundary.
+                    if end < len(buffer):
+                        index = end
+                        return result
+                except json.JSONDecodeError:
+                    pass
+                more = file.read(size)
+                if not more:
+                    result, index = decoder.raw_decode(buffer)
+                    return result
+                buffer += more
+                size *= 2
+
+        def array():
+            take("[")
+            if peek() != "]":
+                while True:
+                    item = value()
+                    if not isinstance(item, dict):
+                        raise ValueError("旧会话条目不是对象")
+                    yield item
+                    del item
+                    if peek() == "]":
+                        break
+                    take(",")
+            take("]")
+
+        if peek() == "[":
+            yield from array()
+        else:
+            take("{")
+            found = False
+            if peek() != "}":
+                while True:
+                    key = value()
+                    take(":")
+                    if key == "conversations" and not found:
+                        yield from array()
+                        found = True
+                    else:
+                        value()
+                    if peek() == "}":
+                        break
+                    take(",")
+            take("}")
+            if not found:
+                raise ValueError("旧会话 JSON 缺少 conversations 数组")
+        if peek():
+            raise ValueError("旧会话 JSON 末尾包含额外内容")
 
 
-def _conversation_cache_path(conversation_id: str) -> Path:
-    _index_path, cache_dir = _conversation_sidecar_paths()
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(conversation_id or "conversation"))
-    return cache_dir / (safe + ".json")
+def _conversation_db_path() -> Path:
+    return CONVERSATIONS_PATH.with_suffix(".sqlite3")
 
 
-def _conversation_search_text(conv: dict) -> str:
-    parts = []
-    for message in conv.get("messages") or []:
-        content = str(message.get("content") or "").strip()
-        if content:
-            parts.append(content)
-        for file in message.get("files") or []:
-            if not isinstance(file, dict):
-                continue
-            name = str(file.get("name") or "").strip()
-            text = str(file.get("text") or "").strip()
-            if name:
-                parts.append(name)
-            if text:
-                parts.append(text)
-    return "\n".join(parts)
+def _encode_conversation_data(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
-def _conversation_index_record(conv: dict) -> dict:
-    summary = conversation_summary(conv, with_context=False)
-    summary["search_text"] = _conversation_search_text(conv)
-    summary["cache_file"] = _conversation_cache_path(str(conv.get("id") or "")).name
-    summary["fingerprint"] = hashlib.sha256(
-        json.dumps(conv, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return summary
+def _conversation_metadata(conv: dict) -> dict:
+    messages = conv.get("messages") or []
+    metadata = {key: value for key, value in conv.items() if key != "messages"}
+    metadata["message_count"] = len(messages)
+    metadata["turn_count"] = sum(message.get("role") == "user" for message in messages)
+    metadata["last_activity_at"] = _conversation_last_activity(conv)
+    return metadata
 
 
-def _conversations_source_stamp() -> dict:
-    try:
-        stat = CONVERSATIONS_PATH.stat()
-        return {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size}
-    except OSError:
-        return {}
+def _write_conversation_metadata(db, metadata: dict) -> None:
+    conv_id = metadata.get("id")
+    if not isinstance(conv_id, str) or not conv_id:
+        raise ValueError("会话 ID 无效")
+    catalog = conversation_list_item(metadata)
+    for key in ("turn_count", "last_activity_at", "memory_excluded", "memory_snapshot_manual", "memory_snapshot_updated_at"):
+        catalog[key] = metadata.get(key)
+    catalog["memory_snapshot_chars"] = len(str(metadata.get("memory_snapshot") or ""))
+    db.execute(
+        """INSERT INTO conversations(id, title, updated_at, archived, metadata, catalog)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at,
+             archived=excluded.archived, metadata=excluded.metadata, catalog=excluded.catalog""",
+        (conv_id, metadata.get("title") or "新对话", metadata.get("updated_at") or "",
+         bool(metadata.get("archived")), _encode_conversation_data(metadata), _encode_conversation_data(catalog)),
+    )
 
 
-def conversation_list_item(summary: dict) -> dict:
-    return {
-        key: summary[key]
-        for key in ("id", "title", "model", "model_name", "created_at", "updated_at", "message_count", "archived")
-        if key in summary
+def _write_conversation_message(db, conv_id: str, position: int, message: dict) -> None:
+    parts = [str(message.get("content") or "")]
+    memory_message = {
+        key: message[key]
+        for key in ("role", "created_at", "active_variant", "variant", "error") if key in message
     }
+    memory_message["content"] = parts[0][:120_000]
+    if message.get("images"):
+        memory_message["images"] = True
+    if message.get("files"):
+        files = [{"name": str(item.get("name") or "文件")} for item in message["files"] if isinstance(item, dict)]
+        memory_message["files"] = files
+        for item in message["files"]:
+            if isinstance(item, dict):
+                parts.extend(str(item.get(key) or "") for key in ("name", "text"))
+    db.execute(
+        """INSERT INTO messages(conversation_id, position, payload) VALUES (?, ?, ?)
+           ON CONFLICT(conversation_id, position) DO UPDATE SET payload=excluded.payload""",
+        (conv_id, position, _encode_conversation_data(message)),
+    )
+    db.execute(
+        """INSERT INTO message_index(conversation_id, position, search_text, memory_payload)
+           VALUES (?, ?, ?, ?) ON CONFLICT(conversation_id, position) DO UPDATE SET
+             search_text=excluded.search_text, memory_payload=excluded.memory_payload""",
+        (conv_id, position, "\n".join(filter(None, parts)), _encode_conversation_data(memory_message)),
+    )
 
 
-def _refresh_conversation_sidecars(conversations: list[dict]) -> None:
-    index_path, cache_dir = _conversation_sidecar_paths()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    old_data = _read_json(index_path, {})
-    old_items = old_data.get("items") if isinstance(old_data, dict) and isinstance(old_data.get("items"), list) else []
-    old_by_id = {str(item.get("id") or ""): item for item in old_items if isinstance(item, dict)}
-    records = []
-    keep_files = set()
-    for conv in conversations:
-        record = _conversation_index_record(conv)
-        conv_id = str(record.get("id") or "")
-        cache_name = str(record.get("cache_file") or "")
-        cache_path = cache_dir / cache_name
-        old = old_by_id.get(conv_id) or {}
-        changed = (
-            not cache_path.exists()
-            or old.get("fingerprint") != record.get("fingerprint")
-        )
-        if changed:
-            _atomic_write_json(cache_path, conv)
-        keep_files.add(cache_name)
-        records.append(record)
-    for cache_path in cache_dir.glob("*.json"):
-        if cache_path.name not in keep_files:
-            try:
-                cache_path.unlink()
-            except OSError:
-                pass
-    source = _conversations_source_stamp()
-    _atomic_write_json(index_path, {"version": 1, "source": source, "items": records})
-    _save_conversation_list(cache_dir, source, records)
+def _initialize_conversation_db(db) -> None:
+    with FILE_LOCK:
+        if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+            return
+        db.execute("PRAGMA journal_mode=WAL")
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                    return
+                db.execute("""CREATE TABLE conversations (
+                    id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    archived INTEGER NOT NULL, metadata TEXT NOT NULL, catalog TEXT NOT NULL)""")
+                db.execute("""CREATE TABLE messages (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY(conversation_id, position)) WITHOUT ROWID""")
+                db.execute("""CREATE TABLE message_index (
+                    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL, search_text TEXT NOT NULL, memory_payload TEXT NOT NULL,
+                    PRIMARY KEY(conversation_id, position)) WITHOUT ROWID""")
+                db.execute("CREATE INDEX conversations_by_time ON conversations(updated_at DESC, id)")
+                if CONVERSATIONS_PATH.is_file():
+                    for conv in _iter_legacy_conversations(CONVERSATIONS_PATH):
+                        metadata = _conversation_metadata(conv)
+                        if db.execute("SELECT 1 FROM conversations WHERE id=?", (metadata.get("id"),)).fetchone():
+                            raise ValueError("旧历史中存在重复的会话 ID")
+                        _write_conversation_metadata(db, metadata)
+                        for position, message in enumerate(conv.get("messages") or []):
+                            _write_conversation_message(db, conv["id"], position, message)
+                        del conv
+                db.execute("PRAGMA user_version=1")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as exc:
+            raise ApiError(f"无法迁移历史对话：{exc}。原 conversations.json 未修改。", 500) from exc
 
 
-def _save_conversation_list(cache_dir: Path, source: dict, records: list[dict]) -> list[dict]:
-    items = [conversation_list_item(record) for record in records]
-    items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
-    _atomic_write_json(cache_dir / "summaries.idx", {"source": source, "items": items})
-    return items
+@contextmanager
+def _conversation_db():
+    with closing(sqlite3.connect(_conversation_db_path(), timeout=15)) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != 1:
+            if version != 0:
+                raise ApiError("无法读取此版本的会话数据库", 500)
+            _initialize_conversation_db(db)
+        yield db
+
+
+def save_conversation(conv: dict, message_positions=()) -> None:
+    metadata = _conversation_metadata(conv) if "messages" in conv else conv
+    with _conversation_db() as db, db:
+        _write_conversation_metadata(db, metadata)
+        for position in message_positions:
+            _write_conversation_message(db, conv["id"], position, conv["messages"][position])
+
+
+def delete_conversation(conv_id: str) -> None:
+    with _conversation_db() as db, db:
+        db.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
+
+
+def load_conversation_metadata(conv_id: str) -> dict | None:
+    with _conversation_db() as db:
+        row = db.execute("SELECT metadata FROM conversations WHERE id=?", (conv_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+
+def load_conversation_metadata_list() -> list[dict]:
+    with _conversation_db() as db:
+        return [json.loads(row[0]) for row in db.execute(
+            "SELECT catalog FROM conversations ORDER BY updated_at DESC, id"
+        )]
+
+
+def conversation_list_item(metadata: dict) -> dict:
+    keys = ("id", "title", "model", "model_name", "created_at", "updated_at", "message_count", "archived")
+    return {key: metadata.get(key) for key in keys}
 
 
 def load_conversation_list() -> list[dict]:
-    _index_path, cache_dir = _conversation_sidecar_paths()
-    source = _conversations_source_stamp()
-    if not source:
-        return []
-    data = _read_json(cache_dir / "summaries.idx", {})
-    if isinstance(data, dict) and data.get("source") == source and isinstance(data.get("items"), list):
-        return data["items"]
-    records = load_conversation_index()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return _save_conversation_list(cache_dir, source, records)
+    return [conversation_list_item(item) for item in load_conversation_metadata_list()]
 
 
-def load_conversation_index() -> list[dict]:
-    index_path, _cache_dir = _conversation_sidecar_paths()
-    data = _read_json(index_path, {})
-    source = data.get("source") if isinstance(data, dict) else {}
-    if isinstance(data, dict) and isinstance(data.get("items"), list) and source == _conversations_source_stamp():
-        return data["items"]
-    conversations = load_conversations()
-    _refresh_conversation_sidecars(conversations)
-    refreshed = _read_json(index_path, {})
-    return refreshed.get("items", []) if isinstance(refreshed, dict) else []
+def _message_position(conv: dict, message: dict) -> int:
+    return next(position for position, item in enumerate(conv["messages"]) if item is message)
 
 
-def load_conversation_by_id(conversation_id: str) -> dict | None:
-    wanted = str(conversation_id or "")
-    if not any(item.get("id") == wanted for item in load_conversation_list()):
-        return None
-    data = _read_json(_conversation_cache_path(wanted), None)
-    if isinstance(data, dict) and data.get("id") == wanted:
-        return data
-    conversations = load_conversations()
-    _refresh_conversation_sidecars(conversations)
-    conv = next((item for item in conversations if item.get("id") == wanted), None)
-    return conv
+def load_conversation_by_id(conv_id: str, *, for_memory: bool = False) -> dict | None:
+    with _conversation_db() as db, db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT metadata FROM conversations WHERE id=?", (conv_id,)).fetchone()
+        if row is None:
+            return None
+        conv = json.loads(row[0])
+        statement = (
+            "SELECT memory_payload FROM message_index WHERE conversation_id=? ORDER BY position"
+            if for_memory else "SELECT payload FROM messages WHERE conversation_id=? ORDER BY position"
+        )
+        conv["messages"] = [json.loads(item[0]) for item in db.execute(statement, (conv_id,))]
+        return conv
 
 
 def search_conversation_index(query: str, limit: int = 80) -> list[dict]:
-    needle = str(query or "").strip()
+    needle = str(query or "").strip()[:200]
     if not needle:
         return []
-    needle_lower = needle.casefold()
-    results = []
-    for item in load_conversation_index():
-        title = str(item.get("title") or "对话")
-        match_type = ""
-        source = ""
-        if needle_lower in title.casefold():
-            match_type = "标题"
-            source = title
-        else:
-            search_text = str(item.get("search_text") or "")
-            if needle_lower in search_text.casefold():
-                match_type = "原文"
-                source = search_text
-        if not match_type:
-            continue
-        results.append((match_type, item, source))
-    results.sort(key=lambda match: (match[0] == "标题", match[1].get("updated_at") or ""), reverse=True)
-    return [
-        {
-            "id": item.get("id"),
-            "title": item.get("title"),
-            "archived": bool(item.get("archived")),
-            "match_type": match_type,
-            "snippet": _search_snippet(source, needle),
-        }
-        for match_type, item, source in results[:max(1, min(200, int(limit or 80)))]
-    ]
+    count = max(1, min(200, int(limit or 80)))
+    folded = needle.casefold()
+
+    def result(row, match_type):
+        conv_id, title, archived, source = row
+        return {"id": conv_id, "title": title, "archived": bool(archived),
+                "match_type": match_type, "snippet": _search_snippet(source, needle)}
+
+    with _conversation_db() as db, db:
+        db.create_function("contains_folded", 1, lambda text: int(folded in text.casefold()))
+        db.execute("BEGIN")
+        hits = [result(row, "标题") for row in db.execute(
+            """SELECT id, title, archived, title FROM conversations WHERE contains_folded(title)
+               ORDER BY updated_at DESC, id LIMIT ?""", (count,)
+        )]
+        if len(hits) < count:
+            rows = db.execute(
+                """SELECT c.id, c.title, c.archived, (
+                       SELECT m.search_text FROM message_index m
+                       WHERE m.conversation_id=c.id AND contains_folded(m.search_text)
+                       ORDER BY m.position LIMIT 1
+                   ) AS snippet_source FROM conversations c
+                   WHERE NOT contains_folded(c.title) AND snippet_source IS NOT NULL
+                   ORDER BY c.updated_at DESC, c.id LIMIT ?""", (count - len(hits),)
+            )
+            hits.extend(result(row, "原文") for row in rows)
+        return hits
 
 
 def _search_snippet(text: str, query: str, radius: int = 80) -> str:
@@ -1779,43 +1884,6 @@ def _search_snippet(text: str, query: str, radius: int = 80) -> str:
     start = max(0, position - radius)
     end = min(len(clean), position + len(query) + radius)
     return ("…" if start else "") + clean[start:end] + ("…" if end < len(clean) else "")
-
-
-def search_conversations_text(conversations: list[dict], query: str, limit: int = 80) -> list[dict]:
-    needle = str(query or "").strip()
-    if not needle:
-        return []
-    needle_lower = needle.casefold()
-    results = []
-    for conv in conversations:
-        title = str(conv.get("title") or "对话")
-        best = None
-        if needle_lower in title.casefold():
-            best = {"match_type": "标题", "snippet": _search_snippet(title, needle)}
-        for message in conv.get("messages") or []:
-            content = str(message.get("content") or "")
-            candidates = [content]
-            for file in message.get("files") or []:
-                if isinstance(file, dict):
-                    candidates.append(str(file.get("name") or ""))
-                    candidates.append(str(file.get("text") or ""))
-            for candidate in candidates:
-                if needle_lower in candidate.casefold():
-                    best = {
-                        "match_type": "原文",
-                        "snippet": _search_snippet(candidate, needle),
-                    }
-                    break
-            if best and best.get("match_type") == "原文":
-                break
-        if best is None:
-            continue
-        summary = conversation_summary(conv, with_context=True)
-        summary.update(best)
-        results.append(summary)
-    results.sort(key=lambda item: (0 if item.get("match_type") == "标题" else 1, item.get("updated_at") or ""), reverse=False)
-    results.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
-    return results[:max(1, min(200, int(limit or 80)))]
 
 
 def normalize_usage(raw: dict | None) -> dict | None:
@@ -2022,6 +2090,8 @@ def save_memory(memory: dict) -> None:
 
 
 def _conversation_last_activity(conv: dict) -> str:
+    if "messages" not in conv:
+        return str(conv.get("last_activity_at") or conv.get("updated_at") or "")
     latest = ""
     latest_ts = 0.0
     for message in conv.get("messages") or []:
@@ -2059,9 +2129,13 @@ def _review_state(memory: dict, conversation_id: str) -> dict:
     return state
 
 
+def _stored_message_count(conv: dict) -> int:
+    return len(conv.get("messages") or []) if "messages" in conv else int(conv.get("message_count") or 0)
+
+
 def _mark_review_success(memory: dict, conv: dict, worth_remembering: bool) -> dict:
     state = _review_state(memory, str(conv.get("id") or ""))
-    state["reviewed_message_count"] = len(conv.get("messages") or [])
+    state["reviewed_message_count"] = _stored_message_count(conv)
     state["reviewed_at"] = utc_now()
     state["worth_remembering"] = bool(worth_remembering)
     state["failures"] = 0
@@ -2080,7 +2154,7 @@ def _mark_review_failure(memory: dict, conv: dict, error: str) -> dict:
     state["failures"] = int(state.get("failures") or 0) + 1
     state["last_error"] = str(error or "unknown error")[:500]
     state["last_failed_at"] = utc_now()
-    state["pending_message_count"] = len(conv.get("messages") or [])
+    state["pending_message_count"] = _stored_message_count(conv)
     state["last_activity_at"] = _conversation_last_activity(conv)
     return state
 
@@ -2125,7 +2199,7 @@ def _touch_memory_entry(memory: dict, conv: dict) -> dict | None:
     if entry is None:
         return None
     entry["title"] = str(conv.get("title") or "对话")[:120]
-    entry["turns"] = len(split_turns(conv.get("messages") or []))
+    entry["turns"] = int(conv.get("turn_count") or 0) if "messages" not in conv else len(split_turns(conv["messages"]))
     entry["updated_at"] = utc_now()
     entry["last_activity_at"] = _conversation_last_activity(conv)
     entry["archived"] = bool(conv.get("archived"))
@@ -2144,7 +2218,7 @@ def _upsert_memory_entry(memory: dict, conv: dict, summary: str | None = None, k
     if keywords is not None:
         entry["keywords"] = [str(x)[:40] for x in keywords if str(x).strip()][:10]
     if mark_reviewed:
-        entry["last_memory_message_count"] = len(conv.get("messages") or [])
+        entry["last_memory_message_count"] = _stored_message_count(conv)
         entry["last_memory_at"] = utc_now()
     return entry
 
@@ -2158,7 +2232,7 @@ def sync_memory_entries(memory: dict, conversations: list[dict]) -> dict:
             continue
         entry["title"] = str(conv.get("title") or "对话")[:120]
         entry["archived"] = bool(conv.get("archived"))
-        entry["turns"] = len(split_turns(conv.get("messages") or []))
+        entry["turns"] = int(conv.get("turn_count") or 0)
         entry["last_activity_at"] = _conversation_last_activity(conv)
         synced.append(entry)
     memory["conversations"] = synced
@@ -2168,14 +2242,14 @@ def sync_memory_entries(memory: dict, conversations: list[dict]) -> dict:
 
 
 def memory_snapshot_summary(conv: dict) -> dict:
-    snapshot = str(conv.get("memory_snapshot") or "")
+    chars = int(conv.get("memory_snapshot_chars") or len(str(conv.get("memory_snapshot") or "")))
     manual = bool(conv.get("memory_snapshot_manual"))
     return {
         "id": conv.get("id"),
         "title": conv.get("title") or "对话",
         "archived": bool(conv.get("archived")),
-        "chars": len(snapshot),
-        "deleted": bool(manual and not snapshot),
+        "chars": chars,
+        "deleted": bool(manual and not chars),
         "manual": manual,
         "updated_at": conv.get("memory_snapshot_updated_at") or conv.get("updated_at"),
     }
@@ -2211,7 +2285,7 @@ def build_memory_snapshot(memory: dict, conversations: list[dict] | None = None)
 
 def memory_search_text(query: str, limit: int = 5) -> str:
     memory = load_memory()
-    all_conversations = load_conversations()
+    all_conversations = load_conversation_metadata_list()
     sync_memory_entries(memory, all_conversations)
     excluded_ids = {
         str(conv.get("id") or "")
@@ -2247,8 +2321,7 @@ def memory_search_text(query: str, limit: int = 5) -> str:
 
 
 def memory_read_text(conversation_id: str) -> str:
-    conversations = load_conversations()
-    conv = next((x for x in conversations if x.get("id") == conversation_id), None)
+    conv = load_conversation_by_id(conversation_id, for_memory=True)
     if conv is None:
         return json.dumps({"error": "conversation_not_found", "message": "找不到这个历史对话"}, ensure_ascii=False)
     memory = load_memory()
@@ -2312,8 +2385,7 @@ def memory_save_text(target: str, content: str, mode: str = "append", conversati
             return json.dumps({"ok": True, "profile_chars": len(new_profile)}, ensure_ascii=False)
         if len(text) > MEMORY_SAVE_MAX_CHARS:
             return json.dumps({"error": "memory_too_large", "message": f"单次对话记忆不能超过 {MEMORY_SAVE_MAX_CHARS} 字，请分成多次写入。"}, ensure_ascii=False)
-        conversations = load_conversations()
-        conv = next((x for x in conversations if x.get("id") == conversation_id), None)
+        conv = load_conversation_by_id(conversation_id, for_memory=True)
         if conv is None:
             return json.dumps({"error": "conversation_not_found"}, ensure_ascii=False)
         if conv.get("memory_excluded"):
@@ -2503,7 +2575,7 @@ def _memory_scan_worker() -> None:
         if not model_info:
             return
         memory_effort = _memory_effort(memory_settings, provider, model_id)
-        conversations = load_conversations()
+        conversations = load_conversation_metadata_list()
     memory = load_memory()
     sync_memory_entries(memory, conversations)
     oversized_summaries = [
@@ -2535,8 +2607,8 @@ def _memory_scan_worker() -> None:
     for conv in conversations:
         if conv.get("archived") or conv.get("memory_excluded"):
             continue
-        messages = conv.get("messages") or []
-        if len(messages) < 2:
+        message_count = int(conv.get("message_count") or 0)
+        if message_count < 2:
             continue
         last = _conversation_last_activity(conv)
         if now_ts - _parse_iso_ts(last) < MEMORY_SCAN_MINUTES * 60:
@@ -2546,11 +2618,16 @@ def _memory_scan_worker() -> None:
         if not reviewed_count:
             entry = _memory_entry(memory, str(conv.get("id") or ""))
             reviewed_count = int(entry.get("last_memory_message_count") or 0) if entry else 0
-        if reviewed_count and len(messages) <= reviewed_count:
+        if reviewed_count and message_count <= reviewed_count:
             continue
         due.append(conv)
-    for conv in due[:MEMORY_REVIEW_MAX_CONVERSATIONS]:
-        conv_id = str(conv.get("id") or "")
+    for item in due[:MEMORY_REVIEW_MAX_CONVERSATIONS]:
+        conv_id = str(item.get("id") or "")
+        conv = load_conversation_by_id(conv_id, for_memory=True)
+        if not conv or conv.get("archived") or conv.get("memory_excluded"):
+            continue
+        if conv.get("message_count") != item.get("message_count") or _conversation_last_activity(conv) != _conversation_last_activity(item):
+            continue
         turns = split_turns(conv.get("messages") or [])
         transcript = _memory_review_transcript(turns, MEMORY_REVIEW_CONTEXT_CHARS)
         entry = _memory_entry(memory, conv_id)
@@ -2569,8 +2646,9 @@ def _memory_scan_worker() -> None:
         except Exception as exc:
             with FILE_LOCK:
                 fresh = load_memory()
-                fresh_conversations = load_conversations()
-                fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv_id), conv)
+                fresh_conv = load_conversation_metadata(conv_id)
+                if not fresh_conv or fresh_conv.get("memory_excluded") or fresh_conv.get("archived"):
+                    continue
                 _mark_review_failure(fresh, fresh_conv, str(exc))
                 save_memory(fresh)
             continue
@@ -2579,8 +2657,9 @@ def _memory_scan_worker() -> None:
         except (ValueError, json.JSONDecodeError) as exc:
             with FILE_LOCK:
                 fresh = load_memory()
-                fresh_conversations = load_conversations()
-                fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv_id), conv)
+                fresh_conv = load_conversation_metadata(conv_id)
+                if not fresh_conv or fresh_conv.get("memory_excluded") or fresh_conv.get("archived"):
+                    continue
                 _mark_review_failure(fresh, fresh_conv, f"invalid memory JSON: {exc}")
                 save_memory(fresh)
             continue
@@ -2596,8 +2675,9 @@ def _memory_scan_worker() -> None:
             if not summary:
                 with FILE_LOCK:
                     fresh = load_memory()
-                    fresh_conversations = load_conversations()
-                    fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv_id), conv)
+                    fresh_conv = load_conversation_metadata(conv_id)
+                    if not fresh_conv or fresh_conv.get("memory_excluded") or fresh_conv.get("archived"):
+                        continue
                     _mark_review_failure(
                         fresh,
                         fresh_conv,
@@ -2617,9 +2697,10 @@ def _memory_scan_worker() -> None:
             worth = False
         with FILE_LOCK:
             fresh = load_memory()
-            fresh_conversations = load_conversations()
-            fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv_id), None)
-            if fresh_conv is None:
+            fresh_conv = load_conversation_metadata(conv_id)
+            if (not fresh_conv or fresh_conv.get("archived") or fresh_conv.get("memory_excluded")
+                    or fresh_conv.get("message_count") != conv.get("message_count")
+                    or _conversation_last_activity(fresh_conv) != _conversation_last_activity(conv)):
                 continue
             if worth:
                 _upsert_memory_entry(
@@ -2665,8 +2746,9 @@ def _memory_scan_worker() -> None:
             for conv, _ in pending_profile:
                 with FILE_LOCK:
                     fresh = load_memory()
-                    fresh_conversations = load_conversations()
-                    fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv.get("id")), conv)
+                    fresh_conv = load_conversation_metadata(conv["id"])
+                    if not fresh_conv or fresh_conv.get("memory_excluded") or fresh_conv.get("archived"):
+                        continue
                     _mark_profile_failure(fresh, fresh_conv, str(exc))
                     save_memory(fresh)
             merged = ""
@@ -2681,8 +2763,9 @@ def _memory_scan_worker() -> None:
                 for conv, _ in pending_profile:
                     with FILE_LOCK:
                         fresh = load_memory()
-                        fresh_conversations = load_conversations()
-                        fresh_conv = next((x for x in fresh_conversations if x.get("id") == conv.get("id")), conv)
+                        fresh_conv = load_conversation_metadata(conv["id"])
+                        if not fresh_conv or fresh_conv.get("memory_excluded") or fresh_conv.get("archived"):
+                            continue
                         _mark_profile_failure(fresh, fresh_conv, reason)
                         save_memory(fresh)
         if not merge_failed:
@@ -3488,7 +3571,28 @@ def stream_chat(
                 finish_reason = ""
                 last_usage = None
                 stream_tool_calls: dict[int, dict] = {}
-                for raw_line in response:
+                lines = iter(response)
+                trailer_deadline = None
+                while True:
+                    if trailer_deadline is not None:
+                        remaining = trailer_deadline - time.monotonic()
+                        # urllib 的 HTTPS 响应通过 HTTPResponse.fp 读取底层套接字。
+                        # 若包装器未暴露套接字，则不为可选用量数据继续等待。
+                        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                        if remaining <= 0 or sock is None:
+                            break
+                        try:
+                            sock.settimeout(remaining)
+                        except OSError:
+                            break
+                    try:
+                        raw_line = next(lines, None)
+                    except (OSError, IncompleteRead):
+                        if trailer_deadline is not None:
+                            break
+                        raise
+                    if raw_line is None:
+                        break
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if not line or line.startswith(":"):
                         continue
@@ -3511,10 +3615,14 @@ def stream_chat(
                         last_usage = usage
                     choices = obj.get("choices") or []
                     if not choices:
+                        if trailer_deadline is not None and usage:
+                            break
                         continue
                     choice = choices[0] or {}
                     if choice.get("finish_reason"):
                         finish_reason = str(choice.get("finish_reason"))
+                        if trailer_deadline is None:
+                            trailer_deadline = time.monotonic() + STREAM_TRAILER_GRACE_SECONDS
                     delta = choice.get("delta") or {}
                     source = delta if isinstance(delta, dict) else {}
                     reasoning = source.get("reasoning_content") or source.get("reasoning") or ""
@@ -7429,8 +7537,9 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
         if (!payload) continue;
         let data;
         try { data = JSON.parse(payload); } catch (_) { continue; }
-        if (data && typeof data.type === "string") onEvent(data);
+        if (data && typeof data.type === "string" && onEvent(data) === false) return false;
       }
+      return true;
     };
     try {
       while (true) {
@@ -7439,7 +7548,10 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
         buffer += decoder.decode(value, { stream: true });
         let index;
         while ((index = buffer.indexOf("\n\n")) !== -1) {
-          handleChunk(buffer.slice(0, index));
+          if (!handleChunk(buffer.slice(0, index))) {
+            reader.cancel().catch(() => {});
+            return;
+          }
           buffer = buffer.slice(index + 2);
         }
       }
@@ -7983,6 +8095,7 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
     }
 
     let stopped = false;
+    let finished = false;
     try {
       await readSSE(response, (event) => {
         if (event.type === "meta") {
@@ -8053,17 +8166,38 @@ if (window.__mhchemLoadFailed) document.write('<script src="https://cdn.bootcdn.
             }
           }
           if (event.usage) assistant.usage = event.usage;
+          if (!assistant.content && !assistant.reasoning && !assistant.error && !job.stopping) {
+            assistant.error = "模型没有返回内容";
+          }
+          finished = true;
+          finishAssistant(assistant, "", job.stopping);
+          return event.title_pending === true;
+        } else if (event.type === "title") {
+          const title = event.title;
+          const convId = event.conversation_id;
+          if (title && convId) {
+            const item = state.conversations.find((item) => item.id === convId);
+            if (item && item.title === event.previous_title) {
+              item.title = title;
+              renderHistory();
+            }
+            if (state.currentId === convId && state.current?.title === event.previous_title) {
+              state.current.title = title;
+              if (state.route === "chat") setPageMeta("CONVERSATION", title);
+            }
+          }
+          return false;
         }
       });
-      if (!assistant.content && !assistant.reasoning && !assistant.error && !job.stopping) {
+      if (!finished && !assistant.content && !assistant.reasoning && !assistant.error && !job.stopping) {
         assistant.error = "模型没有返回内容";
       }
     } catch (error) {
       stopped = error?.name === "AbortError" || job.stopping;
-      if (!stopped) assistant.error = error.message || "读取回答时连接中断";
+      if (!finished && !stopped) assistant.error = error.message || "读取回答时连接中断";
     } finally {
       const wasStopped = stopped || job.stopping;
-      finishAssistant(assistant, "", wasStopped);
+      if (!finished) finishAssistant(assistant, "", wasStopped);
       if (turnAction && !wasStopped && assistant.error) resyncConversation(job.conversationId);
     }
   }
@@ -8707,14 +8841,14 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/memory":
                 config = load_config()
-                conversations = load_conversations()
+                conversations = load_conversation_metadata_list()
                 memory = sync_memory_entries(load_memory(), conversations)
                 settings = (config.get("settings") or {}).get("memory") or {}
                 reviews = memory.get("reviews") or {}
                 snapshots = [
                     memory_snapshot_summary(conv)
                     for conv in conversations
-                    if conv.get("memory_snapshot") or conv.get("memory_snapshot_manual")
+                    if conv.get("memory_snapshot_chars") or conv.get("memory_snapshot_manual")
                 ]
                 retry_count = sum(
                     1 for conv in conversations
@@ -8741,9 +8875,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
             snapshot_match = re.fullmatch(r"/api/memory/snapshots/([^/]+)", path)
             if snapshot_match:
                 conv_id = unquote(snapshot_match.group(1))
-                with FILE_LOCK:
-                    conversations = load_conversations()
-                conv = next((item for item in conversations if item.get("id") == conv_id), None)
+                conv = load_conversation_metadata(conv_id)
                 if conv is None:
                     raise ApiError("对话不存在", 404)
                 result = memory_snapshot_summary(conv)
@@ -8766,23 +8898,20 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     limit = int(query.get("limit", ["80"])[0])
                 except (TypeError, ValueError):
                     limit = 80
-                with FILE_LOCK:
-                    results = search_conversation_index(needle, limit)
+                results = search_conversation_index(needle, limit)
                 self._send_json({"results": results}, compress=True)
                 return
             if path == "/api/conversations":
                 query = parse_qs(urlparse(self.path).query)
                 want_archived = str(query.get("archived", ["0"])[0]).lower() in ("1", "true", "yes")
-                with FILE_LOCK:
-                    items = load_conversation_list()
+                items = load_conversation_list()
                 summaries = [item for item in items if bool(item.get("archived")) == want_archived]
                 self._send_json({"conversations": summaries}, compress=True)
                 return
             match = re.fullmatch(r"/api/conversations/([^/]+)", path)
             if match:
                 conv_id = unquote(match.group(1))
-                with FILE_LOCK:
-                    conv = load_conversation_by_id(conv_id)
+                conv = load_conversation_by_id(conv_id)
                 if not conv:
                     raise ApiError("对话不存在", 404)
                 self._send_json({"conversation": public_conversation(conv)}, compress=True)
@@ -8827,14 +8956,12 @@ class HarnessHandler(BaseHTTPRequestHandler):
             if match:
                 conv_id = unquote(match.group(1))
                 with FILE_LOCK:
-                    conversations = load_conversations()
-                    conv = next((item for item in conversations if item.get("id") == conv_id), None)
+                    conv = load_conversation_metadata(conv_id)
                     if conv is None:
                         raise ApiError("对话不存在", 404)
                     if not conv.get("archived"):
                         raise ApiError("请先归档再删除对话", 400)
-                    conversations = [item for item in conversations if item.get("id") != conv_id]
-                    save_conversations(conversations)
+                    delete_conversation(conv_id)
                 self._send_json({"ok": True})
                 return
             raise ApiError("接口不存在", 404)
@@ -8865,10 +8992,10 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 if len(title) > 60:
                     raise ApiError("对话名称不能超过 60 个字符")
             with FILE_LOCK:
-                conversations = load_conversations()
-                conv = next((item for item in conversations if item.get("id") == conv_id), None)
+                conv = load_conversation_by_id(conv_id) if has_variant else load_conversation_metadata(conv_id)
                 if conv is None:
                     raise ApiError("对话不存在", 404)
+                changed_messages = ()
                 if has_title:
                     conv["title"] = title
                 if has_archived:
@@ -8877,6 +9004,8 @@ class HarnessHandler(BaseHTTPRequestHandler):
                         archived = archived.lower() in ("1", "true", "yes")
                     conv["archived"] = bool(archived)
                 if has_variant:
+                    if conv_id in ACTIVE_CHAT_JOBS:
+                        raise ApiError("这个对话正在生成，请稍后切换回复版本", 409)
                     try:
                         turn_index = int(payload.get("turn_index"))
                         variant_index = int(payload.get("active_variant"))
@@ -8889,8 +9018,9 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     if variant_index < 0 or variant_index >= len(assistants):
                         raise ApiError("回复版本不存在", 400)
                     user["active_variant"] = variant_index
-                save_conversations(conversations)
-                result = conversation_summary(conv)
+                    changed_messages = (_message_position(conv, user),)
+                save_conversation(conv, changed_messages)
+                result = conversation_list_item(_conversation_metadata(conv) if has_variant else conv)
             self._send_json({"conversation": result})
         except ApiError as exc:
             self._send_error_json(exc.message, exc.status)
@@ -8995,14 +9125,13 @@ class HarnessHandler(BaseHTTPRequestHandler):
         if len(snapshot) > MEMORY_SNAPSHOT_EDIT_MAX_CHARS:
             raise ApiError(f"记忆快照不能超过 {MEMORY_SNAPSHOT_EDIT_MAX_CHARS} 字")
         with FILE_LOCK:
-            conversations = load_conversations()
-            conv = next((item for item in conversations if item.get("id") == conv_id), None)
+            conv = load_conversation_metadata(conv_id)
             if conv is None:
                 raise ApiError("对话不存在", 404)
             conv["memory_snapshot"] = snapshot
             conv["memory_snapshot_manual"] = True
             conv["memory_snapshot_updated_at"] = utc_now()
-            save_conversations(conversations)
+            save_conversation(conv)
             result = memory_snapshot_summary(conv)
             result["snapshot"] = snapshot
         self._send_json({"ok": True, "snapshot": result})
@@ -9036,25 +9165,23 @@ class HarnessHandler(BaseHTTPRequestHandler):
             if _memory_entry(memory, conv_id) is None:
                 raise ApiError("记忆索引不存在", 404)
             _remove_memory_entry(memory, conv_id)
-            conversations = load_conversations()
-            conv = next((item for item in conversations if item.get("id") == conv_id), None)
+            conv = load_conversation_metadata(conv_id)
             if conv is not None:
                 conv["memory_excluded"] = True
                 _mark_review_success(memory, conv, False)
-            save_conversations(conversations)
+                save_conversation(conv)
             save_memory(memory)
         self._send_json({"ok": True})
 
     def _handle_delete_memory_snapshot(self, conv_id: str) -> None:
         with FILE_LOCK:
-            conversations = load_conversations()
-            conv = next((item for item in conversations if item.get("id") == conv_id), None)
+            conv = load_conversation_metadata(conv_id)
             if conv is None:
                 raise ApiError("对话不存在", 404)
             conv["memory_snapshot"] = ""
             conv["memory_snapshot_manual"] = True
             conv["memory_snapshot_updated_at"] = utc_now()
-            save_conversations(conversations)
+            save_conversation(conv)
             result = memory_snapshot_summary(conv)
             result["snapshot"] = ""
         self._send_json({"ok": True, "snapshot": result})
@@ -9281,11 +9408,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
         requested_effort = str(payload.get("reasoning_effort") or "").strip()
 
         with FILE_LOCK:
-            conversations = load_conversations()
-            conv = next(
-                (item for item in conversations if item.get("id") == conversation_id),
-                None,
-            )
+            conv = load_conversation_by_id(conversation_id)
             if conv is None:
                 raise ApiError("对话不存在，可能已被删除", 404)
             config = load_config()
@@ -9313,11 +9436,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
             snapshot, provider, provider_id, model_id, model_info, effort
         )
         with FILE_LOCK:
-            conversations = load_conversations()
-            conv = next(
-                (item for item in conversations if item.get("id") == conversation_id),
-                None,
-            )
+            conv = load_conversation_by_id(conversation_id)
             if conv is None:
                 raise ApiError("对话不存在，可能已被删除", 404)
             conv["digest"] = {
@@ -9329,19 +9448,37 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 model_info.get("context_window") or conv.get("context_limit") or CONTEXT_LIMIT_DEFAULT
             )
             conv["updated_at"] = utc_now()
-            save_conversations(conversations)
+            save_conversation(conv)
             result_payload["after_tokens"] = conversation_context(conv)["tokens"]
             result_payload["conversation"] = public_conversation(conv)
 
         self._send_json(result_payload)
 
     def _handle_chat(self, payload: dict) -> None:
+        conversation_id = str(payload.get("conversation_id") or "").strip()
+        job_id = conversation_id or new_id("c_")
+        token = object()
+        with FILE_LOCK:
+            if job_id in ACTIVE_CHAT_JOBS:
+                raise ApiError("这个对话正在生成，请等当前回答结束再发送", 409)
+            ACTIVE_CHAT_JOBS[job_id] = token
+
+        def release_job():
+            with FILE_LOCK:
+                if ACTIVE_CHAT_JOBS.get(job_id) is token:
+                    del ACTIVE_CHAT_JOBS[job_id]
+
+        try:
+            self._run_chat(payload, conversation_id, job_id, release_job)
+        finally:
+            release_job()
+
+    def _run_chat(self, payload: dict, conversation_id: str, job_id: str, release_job) -> None:
         message = str(payload.get("message") or "").strip()
         images = normalize_images(payload.get("images"))
         files = normalize_files(payload.get("files"))
         provider_id = str(payload.get("provider_id") or "").strip()
         model_id = str(payload.get("model") or "").strip()
-        conversation_id = str(payload.get("conversation_id") or "").strip()
         requested_prompt_id = str(payload.get("prompt_id") or "").strip()
         requested_effort = str(payload.get("reasoning_effort") or "").strip()
         raw_web_search = payload.get("web_search")
@@ -9395,14 +9532,10 @@ class HarnessHandler(BaseHTTPRequestHandler):
             else:
                 effort = requested_effort if requested_effort in STANDARD_EFFORTS else ""
 
-            conversations = load_conversations()
             conv = None
             new_conversation_created = False
             if conversation_id:
-                conv = next(
-                    (item for item in conversations if item.get("id") == conversation_id),
-                    None,
-                )
+                conv = load_conversation_by_id(conversation_id)
                 if conv is None:
                     raise ApiError("对话不存在，可能已被删除", 404)
                 if conv.get("archived"):
@@ -9428,7 +9561,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 prompt = prompt_by_id(config, prompt_id) or (config.get("prompts") or [DEFAULT_PROMPTS[0]])[0]
                 now = utc_now()
                 conv = {
-                    "id": new_id("c_"),
+                    "id": job_id,
                     "title": make_title(message or fallback_title),
                     "created_at": now,
                     "updated_at": now,
@@ -9439,7 +9572,6 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     "prompt_name": prompt.get("name"),
                     "system_prompt": prompt.get("content"),
                 }
-                conversations.append(conv)
             elif "system_prompt" not in conv:
                 prompt_id = requested_prompt_id or str(config.get("active_prompt_id") or "")
                 prompt = prompt_by_id(config, prompt_id) or (config.get("prompts") or [DEFAULT_PROMPTS[0]])[0]
@@ -9451,7 +9583,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
             if not environment_text or "运行环境" in environment_text:
                 conv["environment"] = build_environment_note()
             if memory_enabled and not conv.get("memory_snapshot") and not conv.get("memory_snapshot_manual"):
-                conv["memory_snapshot"] = build_memory_snapshot(load_memory(), conversations)
+                conv["memory_snapshot"] = build_memory_snapshot(load_memory(), load_conversation_metadata_list())
 
             now = utc_now()
             conv["provider_id"] = provider_id
@@ -9499,7 +9631,8 @@ class HarnessHandler(BaseHTTPRequestHandler):
                     conv["title"] = make_title(message or fallback_title)
                 upstream_messages = build_upstream_messages(conv)
 
-            save_conversations(conversations)
+            changed_message = _message_position(conv, target_user) if target_user is not None else len(conv["messages"]) - 1
+            save_conversation(conv, (changed_message,))
             summary = conversation_summary(conv, with_context=True)
 
         if new_conversation_created and memory_enabled:
@@ -9527,13 +9660,11 @@ class HarnessHandler(BaseHTTPRequestHandler):
         if memory_enabled:
             tool_schema.extend([memory_search_tool_schema(), memory_read_tool_schema(), memory_save_tool_schema()])
         tool_schema = tool_schema or None
-        active_messages = list(upstream_messages)
-        tool_round = 0
         try:
             run_tool_loop(
                 provider=provider,
                 model_id=model_id,
-                messages=active_messages,
+                messages=upstream_messages,
                 effort=effort,
                 tools=tool_schema,
                 web_enabled=web_enabled,
@@ -9563,6 +9694,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
             except ClientDisconnected:
                 client_gone = True
 
+        del upstream_messages
         if client_gone and not assistant.get("finish_reason"):
             assistant["stopped"] = True
         if error_message:
@@ -9581,12 +9713,9 @@ class HarnessHandler(BaseHTTPRequestHandler):
         auto_title_needed = False
         auto_title_base = ""
         with FILE_LOCK:
-            conversations = load_conversations()
-            conv = next(
-                (item for item in conversations if item.get("id") == summary.get("id")),
-                None,
-            )
-            if conv is not None:
+            latest = load_conversation_metadata(summary["id"])
+            if latest is not None:
+                conv = {**latest, "messages": conv["messages"]}
                 conv["messages"].append(assistant)
                 conv["updated_at"] = utc_now()
                 conv["provider_id"] = provider_id
@@ -9596,7 +9725,7 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 conv["reasoning_effort"] = effort
                 if not conv.get("title"):
                     conv["title"] = make_title(message or fallback_title)
-                save_conversations(conversations)
+                save_conversation(conv, (len(conv["messages"]) - 1,))
                 if memory_enabled:
                     memory = load_memory()
                     if _touch_memory_entry(memory, conv) is not None:
@@ -9604,6 +9733,8 @@ class HarnessHandler(BaseHTTPRequestHandler):
                 auto_title_base = str(conv.get("title") or "")
                 auto_title_needed = bool(
                     new_conversation_created
+                    and memory_settings.get("provider_id")
+                    and memory_settings.get("model_id")
                     and not assistant.get("error")
                     and not assistant.get("stopped")
                     and str(assistant.get("content") or "").strip()
@@ -9614,33 +9745,42 @@ class HarnessHandler(BaseHTTPRequestHandler):
             else:
                 final_summary = summary
 
+        release_job()
+        if not client_gone:
+            try:
+                self._emit_sse("done", {
+                    "conversation": final_summary,
+                    "usage": assistant.get("usage"),
+                    "title_pending": auto_title_needed,
+                })
+            except ClientDisconnected:
+                client_gone = True
+
         if auto_title_needed:
             generated_title = generate_first_turn_title(config, conv)
+            new_title = ""
             if generated_title and generated_title != auto_title_base:
                 with FILE_LOCK:
-                    fresh_conversations = load_conversations()
-                    fresh_conv = next(
-                        (item for item in fresh_conversations if item.get("id") == summary.get("id")),
-                        None,
-                    )
+                    fresh_conv = load_conversation_metadata(summary["id"])
                     if (
                         fresh_conv is not None
                         and not fresh_conv.get("title_auto_generated")
                         and str(fresh_conv.get("title") or "") == auto_title_base
-                        and len(split_turns(fresh_conv.get("messages") or [])) == 1
                     ):
                         fresh_conv["title"] = generated_title
                         fresh_conv["title_auto_generated"] = True
                         fresh_conv["title_generated_at"] = utc_now()
-                        fresh_conv["updated_at"] = utc_now()
-                        save_conversations(fresh_conversations)
-                        final_summary = conversation_summary(fresh_conv, with_context=True)
-
-        if not client_gone:
-            try:
-                self._emit_sse("done", {"conversation": final_summary, "usage": assistant.get("usage")})
-            except ClientDisconnected:
-                pass
+                        save_conversation(fresh_conv)
+                        new_title = generated_title
+            if not client_gone:
+                try:
+                    self._emit_sse("title", {
+                        "conversation_id": summary.get("id"),
+                        "previous_title": auto_title_base,
+                        "title": new_title,
+                    })
+                except ClientDisconnected:
+                    pass
 
     def _start_sse(self) -> None:
         self.send_response(200)
@@ -9692,7 +9832,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="小小肥鱼 本地多轮问答 Agent")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口，默认 8765")
     parser.add_argument("--no-browser", action="store_true", help="启动时不自动打开浏览器")
+    parser.add_argument("--migrate-only", action="store_true", help="只初始化或迁移会话库，不启动网页")
     args = parser.parse_args()
+
+    try:
+        with _conversation_db():
+            pass
+    except (ApiError, OSError, sqlite3.Error) as exc:
+        print(f"无法初始化会话数据库：{exc}", file=sys.stderr)
+        return 1
+    if args.migrate_only:
+        print(f"会话数据库已就绪：{_conversation_db_path()}")
+        return 0
 
     port = args.port
     server = None
